@@ -42,10 +42,13 @@ Three parts make it work:
 - **Up to four connections** can be open at once. A fifth gives `?TOO MANY FILES`.
 - **Reading:**
   - `GET#` never waits; it returns `""` when nothing has arrived yet.
-  - `INPUT#` waits for a CR. At the end of the data it returns, with ST bit 64 set.
+  - `INPUT#` waits for a CR. At the end of the data it returns, with ST bit 64 set. BASIC allows `INPUT#` only in a program, not in direct mode.
   - STOP breaks a wait (ST bit 2).
 - **Writing:** `PRINT#` sends bytes as they are. There is no PETSCII conversion; use `CHR$(10)` and similar where a server wants ASCII line ends.
+- **Names:** host names, URLs and commands are converted to ASCII. Letters typed normally become lowercase, and shifted letters become uppercase. So `LOAD "HTTP://HOST/GAME.PRG",2` typed without shift asks the server for `game.prg`.
 - **Downloads:** `LOAD "HTTP://HOST/GAME.PRG",2` loads to BASIC's start, and `,2,1` loads to the file's own address. A load into banked RAM ($A000) continues into the next banks.
+  - As on a C64, a direct-mode `LOAD ...,2,1` sets BASIC's end-of-program pointer to the end of the load. Type `NEW` before using BASIC variables again, or the next statement fails with `?OUT OF MEMORY`.
+- **HTTPS:** the helper uses Downloader's CA bundle (`Scripts/.config/downloader/cacert.pem`, kept current by update_all). Without it, it uses the system bundle.
 
 ### The command channel (secondary address 15)
 
@@ -73,6 +76,8 @@ After a failed OPEN (ST bit 128), channel 15 gives the reason:
 | 69 | no helper |
 
 ## Building and testing
+
+`test/x16hw.sh` drives the core on a MiSTer from a PC for hardware tests: it types, presses OSD keys and takes screenshots over key-based SSH. It uses the uinput scripts from the C65_MiSTer repository.
 
 ```powershell
 cl65 -t none -C netdrv.cfg -o NETDRV.PRG netdrv.s
