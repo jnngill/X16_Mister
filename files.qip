@@ -29,6 +29,8 @@ set_global_assignment -name SYSTEMVERILOG_FILE rtl/spi_sd_master.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/smc_i2c_slave.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/i2c_bb.sv
 set_global_assignment -name SYSTEMVERILOG_FILE rtl/i2c_open_drain.sv
+# NetBridge socket-mode window (copied from github.com/jnngill/MiSTer_NetBridge hdl/)
+set_global_assignment -name SYSTEMVERILOG_FILE rtl/netbridge/netbridge_window.sv
 
 # ---- P65C816 CPU (VHDL, 65C816 branch) -----------------------------------
 # The X16-fixed copy (B-flag, emu-mode SP, native DL!=0, IRQ sync).  All in

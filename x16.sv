@@ -140,6 +140,7 @@ module emu
         "O[1],CPU,65C816,65C02;", // status[1] -> cpu02_sel (latched in reset)
         "O[2],MiSTer UART,$9FE0,$9FE8;", // fixed host-UART guest address
         "-;",
+        "O[6],Network ($9FC0),Off,On;", // status[6]: NetBridge socket-mode window (rtl/netbridge, net/NETDRV)
         "O[5],VERA2 Bitmap Layer,Off,On;", // status[5] master-enable: SDRAM 640x480 4/8bpp bitmap ($9F60). Moved off O[2] -- that's the serial card's MiSTer UART selector.
         "O[4],Cart mount,RAM,Typed;", // status[4]: how "Mount Cart" (SC2) reads the image -- 0=RAM (raw all-RAM image, every bank 32-255 writable, persistent dirty-sector save-back), 1=Typed (parse the X16 .crt header for per-bank ROM/RAM/NVRAM, volatile)
         "O[3],Cart Banks 32+,By Cart,All RAM;", // status[3]: 0=By Cart (per-bank ROM/RAM from the mount's mask; no cart = ROM), 1=All RAM (force every cart bank 32-255 writable regardless, no cart needed)
@@ -555,6 +556,9 @@ module emu
     wire serial0_cs = dec_valid & (cpu_a[15:3] == 13'h13FC);       // $9FE0-$9FE7
     wire serial1_cs = dec_valid & (cpu_a[15:3] == 13'h13FD);       // $9FE8-$9FEF
     wire bmp_cs    = dec_valid & (cpu_a[15:4]  == 12'h9F6);          // $9F60-$9F6F bitmap
+    // NetBridge window ($9FC0-$9FC7, IO6), OSD-gated: Off = open bus as before
+    wire net_en;
+    wire net_cs    = dec_valid & net_en & (cpu_a[15:3] == 13'h13F8);  // $9FC0-$9FC7
     wire hi_ram_cs = dec_valid & (cpu_a[15:13] == 3'b101);           // $A000-$BFFF
     wire lowram_cs = dec_valid & ~(cpu_a[15:14] == 2'b11)
                    & ~(cpu_a[15:8] == 8'h9F) & ~(cpu_a[15:13] == 3'b101); // $0000-$9EFF
@@ -933,7 +937,8 @@ module emu
     wire spi_stall;   // from the SD SPI master below (holds $9F3E reads only)
     // each backing store's ready idles at 1 when unselected, so a plain AND
     // combines HiRAM-BRAM, HiRAM-SDRAM and cart-SDRAM stalls
-    wire mem_ready = bram_rdy & sdram_rdy;
+    wire net_ready;   // NetBridge window: a DATA read waiting for its DDR word
+    wire mem_ready = bram_rdy & sdram_rdy & net_ready;
     wire cpu_rdy_base = (~vera_read | (vera_read_stall >= 2'd2)) & mem_ready;
     assign cpu_rdy = cpu_rdy_base & ~spi_stall;   // spi_stall: hold CPU during a $9F3E xfer
 
@@ -1502,6 +1507,44 @@ module emu
     assign UART_DTR = serial_uart_sel ? serial1_dtr : serial0_dtr;
 
     // ========================================================================
+    // Network: NetBridge socket-mode window ($9FC0-$9FC7).  OSD status[6].
+    //
+    // A byte window onto the NetBridge shared area in HPS DDR3 (ARM
+    // 0x3FF00000): the 6502 driver (net/netdrv.s) runs the socket protocol
+    // (MiSTer_NetBridge docs/SOCKETS.md) through it, and the MiSTer's
+    // netbridge helper holds the actual TCP connections.  The window stalls
+    // the CPU (net_ready, in mem_ready) only on a DATA read whose 64-bit word
+    // is not cached yet; writes are queued.  net_ready depends on cpu_a /
+    // cpu_rwn and registers only (never on cpu_rdy), like the VERA read stall.
+    // DDRAM is otherwise unused by this core, so the window owns the port.
+    // ========================================================================
+    reg [1:0] net_en_sync = 2'b00;            // status is hps-side (sdram_clk)
+    always @(posedge cpu_clk) net_en_sync <= {net_en_sync[0], status[6]};
+    assign net_en = net_en_sync[1];
+
+    wire [7:0] net_do;
+    netbridge_window u_net (
+        .clk            (cpu_clk),
+        .reset          (~cpu_reset_n | ~net_en),
+        .beat           (net_en),
+        .cs             (net_cs),
+        .rd             (cpu_rwn),
+        .a              (cpu_a[2:0]),
+        .din            (cpu_do),
+        .commit         (cpu_rdy),
+        .dout           (net_do),
+        .ready          (net_ready),
+        .ddr_addr       (DDRAM_ADDR),
+        .ddr_rd         (DDRAM_RD),
+        .ddr_we         (DDRAM_WE),
+        .ddr_din        (DDRAM_DIN),
+        .ddr_be         (DDRAM_BE),
+        .ddr_busy       (DDRAM_BUSY),
+        .ddr_dout       (DDRAM_DOUT),
+        .ddr_dout_ready (DDRAM_DOUT_READY)
+    );
+
+    // ========================================================================
     // SDRAM-backed bitmap layer ($9F60-$9F6F).  OSD master-enable = status[5].
     // Register block (cpu_clk) + scanout engine (pix_clk fill in sdram_clk).
     // Composited over VERA by the VGA mux below; VERA is untouched.
@@ -1648,6 +1691,7 @@ module emu
                     via2_cs   ? via2_data    :
                     serial0_cs ? serial0_data :
                     serial1_cs ? serial1_data :
+                    net_cs     ? net_do       :   // $9FC0-$9FC7 NetBridge window
                     bmp_fb_rd  ? sdram_rd     :   // $9F65 read = framebuffer byte (SDRAM)
                     bmp_sel    ? bmp_do       :   // $9F60-$9F6F bitmap regs (OSD-gated)
                     lowram_cs ? lowram_data  :
@@ -1769,14 +1813,9 @@ module emu
     assign SD_MOSI   = 1'b0;
     assign SD_CS     = 1'b1;
 
-    // DDRAM (unused)
+    // DDRAM: the NetBridge window (u_net above), single words
     assign DDRAM_CLK      = cpu_clk;
-    assign DDRAM_BURSTCNT = 8'h00;
-    assign DDRAM_ADDR     = 29'h0;
-    assign DDRAM_RD       = 1'b0;
-    assign DDRAM_DIN      = 64'h0;
-    assign DDRAM_BE       = 8'h00;
-    assign DDRAM_WE       = 1'b0;
+    assign DDRAM_BURSTCNT = 8'h01;
 
     // SDRAM driven by ext_ram_sdram (HiRAM) -- see u_hiram above.
 
