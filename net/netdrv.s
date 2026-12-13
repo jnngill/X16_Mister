@@ -31,23 +31,6 @@
 .macpack longbranch
 .import __RESIDENT_LOAD__, __RESIDENT_RUN__, __RESIDENT_SIZE__
 
-; ---- NetBridge window
-NET_AL  = $9FC0
-NET_AH  = $9FC1
-NET_D   = $9FC2
-NET_ID  = $9FC3
-NET_VER = $9FC4
-
-; ---- shared area (docs/SOCKETS.md)
-A_ALIVE   = $0A
-A_CMDSEQ  = $20
-A_CMD     = $21
-A_PAYLOAD = $40
-A_RSPSEQ  = $C0
-A_DESC    = $01      ; descriptors: page $01, socket n at $n0
-A_TXRING  = $08      ; pages: socket n at $0800 + n*$200
-A_RXRING  = $10      ; socket n at $1000 + n*$800
-
 C_CONNECT = 1
 C_LISTEN  = 2
 C_HTTPGET = 3
@@ -111,16 +94,9 @@ install:
         ldx #<s_banner
         ldy #>s_banner
         jsr print
-        ; the window answers?
-        lda NET_ID
-        cmp #$4E
-        bne @nohw
-        lda NET_VER
-        cmp #1
-        beq @hw
-@nohw:  ldx #<s_nohw
-        ldy #>s_nohw
-        jmp print
+        jsr t_probe             ; the hardware is there? (says so if not)
+        bcc @hw
+        rts
 
 @hw:    jsr find_rom
         bcc @romok
@@ -137,7 +113,7 @@ install:
         bpl :-
         jsr set_top
         jsr hook
-        jsr area_init
+        jsr t_init
         ldx #<s_again
         ldy #>s_again
         jmp print
@@ -156,7 +132,7 @@ install:
         jsr patch
         jsr set_top
         jsr hook
-        jsr area_init
+        jsr t_init
         ldx #<s_ok
         ldy #>s_ok
         jmp print
@@ -243,53 +219,6 @@ set_top:
         cpx #8
         bne @p
         rts
-
-; ---- the area: header, then a RESET so no socket is left from before
-area_init:
-        lda #0
-        tax
-        jsr setp
-        lda #$E7
-        sta NET_D               ; +0
-        lda #3
-        sta NET_D               ; +1 socket mode
-        ldx #8
-:       stz NET_D               ; +2..+9 stay 0 (no frame-mode NIC)
-        dex
-        bne :-
-        lda #$18
-        ldx #0
-        jsr setp
-        ldx #0
-:       lda s_sig,x
-        sta NET_D
-        inx
-        cpx #7
-        bne :-
-        ; carry on from the sequence number already there
-        lda #A_CMDSEQ
-        ldx #0
-        jsr setp
-        lda NET_D
-        sta cmdseq
-        ; the helper takes up to a second to see the heartbeat
-        lda #<90
-        ldx #>90
-        jsr tmo_start
-@w:     jsr helper_ok
-        bcc @up
-        jsr tmo_tick
-        bcc @w
-        ldx #<s_nohelper
-        ldy #>s_nohelper
-        jmp print
-@up:    stz cblen
-        lda #C_RESET
-        ldx #0
-        jsr issue
-        rts
-
-s_sig:  .byte "MiSTNet"
 
 ; ---- find the KERNAL variables and BASIC's top-of-memory pointers; C=1 on failure
 find_rom:
@@ -611,16 +540,11 @@ print:  stx zptr
         bne :-
 :       rts
 
-s_banner:  .byte CR, "NETDRV 1.0 - NETWORK ON DEVICE 2", CR, 0
-s_nohw:    .byte "NO NETWORK HARDWARE: SET THE OSD", CR
-           .byte "OPTION NETWORK ($9FC0) TO ON.", CR, 0
 s_rom:     .byte "UNSUPPORTED ROM.", CR, 0
 s_busy:    .byte "THE TOP OF BASIC MEMORY IS ALREADY", CR
            .byte "TAKEN BY ANOTHER PROGRAM.", CR, 0
 s_ok:      .byte "READY. TRY: OPEN 15,2,15,", $22, "STATUS", $22, CR, 0
 s_again:   .byte "RECONNECTED.", CR, 0
-s_nohelper:.byte "THE NETBRIDGE HELPER IS NOT RUNNING ON", CR
-           .byte "THE MISTER (SCRIPTS: NETBRIDGE).", CR, 0
 
 k_la:      .word 0
 k_fa:      .word 0
@@ -664,10 +588,6 @@ old_load    = old_vecs+18
 f_used:     .res NSOCK          ; open as a file
 f_lfn:      .res NSOCK
 f_dead:     .res NSOCK          ; the connection never opened
-rxt_lo:     .res NSOCK          ; rx_tail
-rxt_hi:     .res NSOCK
-txh_lo:     .res NSOCK          ; tx_head
-txh_hi:     .res NSOCK
 c_open:     .byte 0             ; the command channel
 c_lfn:      .byte 0
 cur_in:     .byte 0             ; 0 none, 1-4 socket+1, $80 command channel
@@ -741,11 +661,6 @@ zp_restore:
         bpl :-
         rts
 
-; ---- window pointer: A = low, X = high
-setp:   sta NET_AL
-        stx NET_AH
-        rts
-
 ; ---- timeouts in jiffies (A/X = count)
 tmo_start:
         sta tmo_lo
@@ -771,22 +686,6 @@ tmo_tick:
 @yes:   sec
         rts
 
-; ---- C=0 if the helper serves the area (alive, version 3+)
-helper_ok:
-        lda #A_ALIVE
-        ldx #0
-        jsr setp
-        lda NET_D
-        cmp #$A5
-        bne @no
-        lda NET_D
-        cmp #3
-        bcc @no
-        clc
-        rts
-@no:    sec
-        rts
-
 ; ---- the message channel 15 reads: A/X = a zero-terminated string
 set_msg:
         sta @src+1
@@ -804,166 +703,7 @@ set_msg:
 m_ok:      .byte "00,OK", 0
 m_syntax:  .byte "30,SYNTAX ERROR", 0
 m_timeout: .byte "64,TIMEOUT", 0
-m_nohelp:  .byte "69,NO HELPER", 0
 m_break:   .byte "64,BREAK", 0
-
-; ---- issue a command: A = command, X = socket, payload in cbuf/cblen.
-; Waits for the answer (20 s at most, STOP gives up).  Returns A = result,
-; C=1 if not 0; the message goes to channel 15.
-issue:
-        sta tmp
-        stx tmp2
-        jsr helper_ok
-        bcc @go
-        lda #<m_nohelp
-        ldx #>m_nohelp
-        jsr set_msg
-        lda #69
-        sec
-        rts
-@go:    lda #A_PAYLOAD
-        ldx #0
-        jsr setp
-        ldy #0
-:       cpy cblen
-        beq :+
-        lda cbuf,y
-        sta NET_D
-        iny
-        bra :-
-:       lda #A_CMD
-        ldx #0
-        jsr setp
-        lda tmp
-        sta NET_D               ; +$21 command
-        lda tmp2
-        sta NET_D               ; +$22 socket
-        stz NET_D               ; +$23
-        lda cblen
-        sta NET_D               ; +$24 length
-        inc cmdseq
-        lda #A_CMDSEQ
-        ldx #0
-        jsr setp
-        lda cmdseq
-        sta NET_D               ; go
-        lda #<1200
-        ldx #>1200
-        jsr tmo_start
-@wait:  lda #A_RSPSEQ
-        ldx #0
-        jsr setp
-        lda NET_D
-        cmp cmdseq
-        beq @done
-        jsr STOP
-        beq @brk
-        jsr tmo_tick
-        bcc @wait
-        lda #<m_timeout
-        ldx #>m_timeout
-        jsr set_msg
-        lda #64
-        sec
-        rts
-@brk:   lda #<m_break
-        ldx #>m_break
-        jsr set_msg
-        lda #2
-        jsr set_st
-        lda #64
-        sec
-        rts
-@done:  lda NET_D               ; +$C1 result (same word: one snapshot)
-        sta res_
-        lda NET_D               ; +$C2 length
-        cmp #61
-        bcc :+
-        lda #60
-:       sta msglen
-        lda NET_D               ; +$C3
-        ldy #0
-:       cpy msglen
-        beq :+
-        lda NET_D
-        sta msg,y
-        iny
-        bra :-
-:       stz msgpos
-        lda res_
-        cmp #1                  ; C=1 if not 0
-        rts
-
-; ---- descriptor of socket X: pointer to +A (A = offset in the descriptor)
-desc_p: sta tmp
-        txa
-        asl
-        asl
-        asl
-        asl
-        ora tmp
-        phx
-        ldx #A_DESC
-        jsr setp
-        plx
-        rts
-
-; ---- data available on socket X: Z=0 if some.  A = descriptor state.
-; Reads state, error and rx_head in one go; leaves the count in tmp/tmp2.
-rx_avail:
-        lda #0
-        jsr desc_p
-        lda NET_D               ; state
-        sta res_
-        lda NET_D               ; error
-        lda NET_D               ; rx_head
-        sec
-        sbc rxt_lo,x
-        sta tmp
-        lda NET_D
-        sbc rxt_hi,x
-        sta tmp2
-        lda res_
-        ldy tmp
-        bne :+
-        ldy tmp2
-:       rts
-
-; ---- one byte from socket X's RX ring (some must be there) -> A
-rx_byte:
-        ; ring pointer: $1000 + X*$800 + (tail & $7FF)
-        lda rxt_hi,x
-        and #$07
-        sta tmp
-        txa
-        asl
-        asl
-        asl
-        ora tmp
-        clc
-        adc #A_RXRING
-        phx
-        tax
-        pla
-        pha
-        tay                     ; Y = socket
-        lda rxt_lo,y
-        jsr setp
-        lda NET_D
-        sta rxb
-        plx
-        ; tail + 1, low byte first
-        inc rxt_lo,x
-        bne :+
-        inc rxt_hi,x
-:       lda #8
-        jsr desc_p
-        lda rxt_lo,x
-        sta NET_D
-        lda rxt_hi,x
-        sta NET_D
-        lda rxb
-        rts
 
 ; ---- socket X: next byte, not waiting.  C=0 and A = byte, or C=1 if none
 ; (and ST gets $40 at the end of the data).
@@ -1008,63 +748,6 @@ sock_getw:
 READST_raw:
         lda #0
         jmp set_st              ; ORA 0: A = STATUS
-
-; ---- socket X: send A, waiting for room.  Dropped if the socket is gone.
-sock_put:
-        sta outc
-@w:     lda f_dead,x
-        bne @drop
-        lda #4                  ; tx_tail
-        jsr desc_p
-        lda txh_lo,x
-        sec
-        sbc NET_D
-        sta tmp
-        lda txh_hi,x
-        sbc NET_D
-        cmp #>512               ; used < 512 ?
-        bcc @room
-        ; full: is it still alive?
-        lda #0
-        jsr desc_p
-        lda NET_D
-        cmp #ST_EOF
-        bcs @drop
-        phx
-        jsr STOP
-        beq @stop
-        plx
-        bra @w
-@stop:  plx
-        lda #2
-        jsr set_st
-@drop:  rts
-@room:  ; $0800 + X*$200 + (head & $1FF)
-        lda txh_hi,x
-        and #$01
-        sta tmp
-        txa
-        asl
-        ora tmp
-        ora #A_TXRING
-        phx
-        pha
-        lda txh_lo,x
-        plx
-        jsr setp
-        plx
-        lda outc
-        sta NET_D
-        inc txh_lo,x
-        bne :+
-        inc txh_hi,x
-:       lda #$0A                ; tx_head, low byte first
-        jsr desc_p
-        lda txh_lo,x
-        sta NET_D
-        lda txh_hi,x
-        sta NET_D
-        rts
 
 ; ---- A = logical file number: C=1 if it is ours, Y = socket or $80 (channel 15)
 find_lfn:
@@ -1171,16 +854,7 @@ h_open:
         lda la_
         sta f_lfn,x
         stz f_dead,x
-        stz rxt_lo,x
-        stz rxt_hi,x
-        stz txh_lo,x
-        stz txh_hi,x
-        lda #8                  ; our counters in the area start at 0 too
-        jsr desc_p
-        stz NET_D
-        stz NET_D
-        stz NET_D
-        stz NET_D
+        jsr slot_reset
         jsr open_kind           ; A = command, cbuf = payload; C=1 bad name
         bcs @bad
         ldx slot
@@ -1340,6 +1014,16 @@ h_ckout:
 ; ---- CLRCHN: a command typed without a CR runs now, as on a disk drive
 h_clrch:
         lda cur_out
+        beq @cmd
+        bmi @cmd
+        phx                     ; a socket: what is buffered goes now
+        phy
+        tax
+        dex
+        jsr sock_flush
+        ply
+        plx
+@cmd:   lda cur_out
         bpl :+
         lda kblen
         beq :+
@@ -1550,14 +1234,8 @@ h_load:
         lda #1                  ; TOO MANY FILES
         jmp @err
 :       stx slot
-        stz rxt_lo,x
-        stz rxt_hi,x
-        lda #8
-        jsr desc_p
-        stz NET_D
-        stz NET_D
-        stz NET_D
-        stz NET_D
+        stz f_dead,x
+        jsr slot_reset
         ; the URL
         jsr get_fnadr
         jsr get_fnlen
@@ -1683,4 +1361,14 @@ zp_restore_xy:
         plx
         rts
 
+; ============================================================================
+; The transport: the NetBridge window (MiSTer) or Zimodem on a serial card
+; ============================================================================
+.ifdef ZIMODEM
+.include "t_zimodem.inc"
+.else
+.include "t_window.inc"
+.endif
+
+.segment "RESIDENT"
 res_end:

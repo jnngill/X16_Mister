@@ -75,6 +75,38 @@ After a failed OPEN (ST bit 128), channel 15 gives the reason:
 | 68 | connection lost |
 | 69 | no helper |
 
+## A real X16: NETZIM.PRG and a Zimodem card
+
+`NETZIM.PRG` is the same driver built for a serial card, so the same BASIC programs run on a real Commander X16.
+
+The card it is written for is the TexElec Commander X16 Serial & Network Card: a TL16C2550 UART plus an ESP32 running [Zimodem](https://github.com/bozimmerman/Zimodem). Any 16550-type UART wired to a Zimodem modem with RTS/CTS also works.
+
+**Setup:**
+1. Join the modem to your WiFi once, from a terminal program: `ATW"ssid,password"` then `AT&W`.
+2. Leave the card at its defaults: the network port at `$9FE0` (IO7 low), 115200 baud, RTS/CTS.
+3. On the X16, run `LOAD "NETZIM.PRG",8,1` and then `RUN`. BASIC's top of memory goes down to `$8900`, which costs 5.6 KB: about 4.5 KB is the driver, and 1 KB is a 256-byte receive buffer for each connection.
+
+**How it talks to the modem:**
+- The driver uses Zimodem's command mode with packets. On every install it sets the modem up with `ATE0V1Q0` and then `ATV1X1Q0R0S0=1S45=0&K3HN0`. If the modem doesn't answer, the driver tries `+++` first, in case the modem is still online from a terminal session.
+- Flow control is RTS/CTS in hardware both ways: `AT&K3` on the modem, and auto-RTS/CTS on the UART. The modem waits while BASIC isn't reading, and nothing is lost.
+
+**Differences from the MiSTer version:**
+
+| | MiSTer (`NETDRV.PRG`) | Zimodem (`NETZIM.PRG`) |
+|---|---|---|
+| `STATUS` | `00,OK,<IP>,<host name>` | `00,OK,<IP>,ZIMODEM`; error 65 when the modem isn't on WiFi |
+| `RESOLVE` | the address | `30,NOT SUPPORTED`: Zimodem has no DNS command |
+| `PING` | round trip | the time for the modem's `AT+PING`, to about 17 ms |
+| A failed `OPEN "TCP:..."` | 62 host not found, 63 refused, 64 timeout... | 63 `NO ANSWER` for all of them; Zimodem doesn't say which. 65 when the modem isn't on WiFi |
+| `OPEN "TCP::port"` | | only one socket can wait for a caller at a time, because Zimodem's `CONNECT n` doesn't say which port was called |
+| Downloads | streamed by the helper | `AT&G`: the modem fetches the whole file into its flash first, then sends it, so large files take a while to start. HTTPS works if the modem's firmware accepts the server's certificate |
+| No hardware | 69 `NO HELPER` | 69 `NO MODEM` |
+
+**Limits:**
+- A connection whose data nobody reads holds up the others once its 256-byte buffer is full. The modem sends packets in turn, and the one at the front waits. So read every connection you open.
+- A download blocks the modem until it has been sent. If BASIC stops reading a download for more than 10 seconds, Zimodem gives up on it and the rest is lost.
+- A different card address or baud rate needs a rebuild: `--asm-define UART=$9F60`. The baud rate is the `DIVISOR` constant in `t_zimodem.inc`.
+
 ## Building and testing
 
 `test/x16hw.sh` drives the core on a MiSTer from a PC for hardware tests: it types, presses OSD keys and takes screenshots over key-based SSH. It uses the uinput scripts from the C65_MiSTer repository.
@@ -82,6 +114,12 @@ After a failed OPEN (ST bit 128), channel 15 gives the reason:
 ```powershell
 cl65 -t none -C netdrv.cfg -o NETDRV.PRG netdrv.s
 ```
+
+```powershell
+cl65 -t none -C netzim.cfg --asm-define ZIMODEM=1 -o NETZIM.PRG netdrv.s
+```
+
+`netdrv.s` holds the KERNAL hooks, which both builds share. The transport is `t_window.inc` (the NetBridge window) or `t_zimodem.inc` (Zimodem on a UART).
 
 `test/test_netdrv.py` runs the real `NETDRV.PRG` on a small 65C02 emulator, with no FPGA needed:
 
@@ -92,6 +130,22 @@ cl65 -t none -C netdrv.cfg -o NETDRV.PRG netdrv.s
 
 ```powershell
 python test/test_netdrv.py <sockets_test.exe> <rom.bin>
+```
+
+`test/test_netzim.py` does the same for `NETZIM.PRG`, but on emulated hardware: a TL16C2550 with auto flow control, wired to `test/zimsim.py`.
+
+- `zimsim.py` is a Zimodem stand-in that follows Zimodem's own command parser and packet sender (`zcommand.ino`). It makes real TCP connections and real HTTP fetches.
+- On top of the MiSTer test's cases, it covers:
+  - all 256 byte values through the packet parser;
+  - two sockets read in reverse order;
+  - a listener with a caller;
+  - an HTTP stream followed by another command;
+  - a modem left in a non-default state;
+  - a missing card and a modem that doesn't answer.
+- The run takes several minutes.
+
+```powershell
+python test/test_netzim.py <rom.bin>
 ```
 
 The X16 ROM is not part of this repository.
