@@ -252,6 +252,13 @@ case "${1:-both}" in
     vlog -quiet -sv ../rtl/smc_x16.sv ../rtl/ps2_to_smc_bridge.sv tb_smccombo.v
     vsim -c -do "run -all; quit -f" tb_smccombo 2>&1 | grep -E "CMB|Error|Fatal"
     exit 0 ;;
+  smcrace)
+    # SMC read/pop race (2026-12-13): a key or mouse packet arriving while
+    # the KERNAL reads an empty FIFO must wait for the next read, not be
+    # popped unsent (the dropped keystrokes).
+    vlog -quiet -sv ../rtl/smc_x16.sv tb_smcrace.v
+    vsim -c -do "run -all; quit -f" tb_smcrace 2>&1 | grep -E "RACE|Error|Fatal"
+    exit 0 ;;
   wai)
     # WAI/STP (2026-07-07): P65C816 native + r65c02 wai_shim control build.
     # (bare r65c02 without the shim documented-fails: $CB/$DB = 1-cycle NOPs)

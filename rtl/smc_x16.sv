@@ -388,6 +388,12 @@ module smc_x16 #(
     logic       kbd_pop;             // 1-cycle when a keyboard byte is delivered
     logic       mouse_pop;           // 1-cycle when a complete mouse packet is delivered
     logic [7:0] tx_byte_pre;         // next byte to serve on an I2C read
+    // What the byte on the wire really is, latched with it.  The pops at
+    // the ACK must follow these, not the FIFO/packet state at ACK time: a
+    // key pushed while an empty-FIFO $00 is being sent would otherwise be
+    // popped without ever being delivered (dropped keystrokes).
+    logic       tx_kbd;              // the byte being sent is a FIFO keycode
+    logic       tx_mouse;            // the packet being sent was present at its first byte
     logic       unused_state_sink;
 
     // Combinational: decode the UART byte under the current state and
@@ -699,16 +705,20 @@ module smc_x16 #(
                 // NACKs after a single byte for $07/$41.
                 tx_byte_next = 8'h00;
 
+            // Later bytes of a packet come only from the packet that was
+            // present at its first byte (tx_mouse); a packet arriving
+            // mid-read waits for the next read.  After byte 3 the next
+            // read starts afresh.
             CMD_GET_MOUSE_MOV,
             CMD_GET_MOUSE_MOV_FAST:
-                tx_byte_next = mouse_has_pkt ? mouse_next_byte : 8'h00;
+                tx_byte_next = (tx_mouse && mouse_rd_idx != 2'd3) ? mouse_next_byte : 8'h00;
 
             CMD_GET_PS2DATA_FAST: begin
                 case (ps2_rd_phase)
                     3'd0:    tx_byte_next = mouse_has_pkt ? mouse_pkt[0] : 8'h00;
-                    3'd1:    tx_byte_next = mouse_has_pkt ? mouse_pkt[1] : 8'h00;
-                    3'd2:    tx_byte_next = mouse_has_pkt ? mouse_pkt[2] : 8'h00;
-                    3'd3:    tx_byte_next = mouse_has_pkt ? mouse_pkt[3] : 8'h00;
+                    3'd1:    tx_byte_next = tx_mouse ? mouse_pkt[1] : 8'h00;
+                    3'd2:    tx_byte_next = tx_mouse ? mouse_pkt[2] : 8'h00;
+                    3'd3:    tx_byte_next = tx_mouse ? mouse_pkt[3] : 8'h00;
                     default: tx_byte_next = kfifo_empty   ? 8'h00       : kfifo[kfifo_rd_ptr];
                 endcase
             end
@@ -741,6 +751,8 @@ module smc_x16 #(
             kbd_status_r    <= 8'hFA;        // pretend last command OK
             sda_drive_low   <= 1'b0;
             tx_shift        <= 8'h00;
+            tx_kbd          <= 1'b0;
+            tx_mouse        <= 1'b0;
             kbd_pop         <= 1'b0;
             mouse_pop       <= 1'b0;
             power_off_req   <= 1'b0;
@@ -846,6 +858,16 @@ module smc_x16 #(
                             // remaining 7 bits in order.
                             sda_drive_low <= ~tx_byte_pre[7];
                             tx_shift      <= {tx_byte_pre[6:0], 1'b0};
+                            // the first byte of a read: a keycode for
+                            // $07/$41 and $43 (phase 0), a packet's first
+                            // byte for $21/$42 (mouse_rd_idx is 0 here)
+                            tx_kbd        <= !kfifo_empty &&
+                                             (eff_cmd == CMD_GET_KEYCODE ||
+                                              eff_cmd == CMD_GET_KEYCODE_FAST ||
+                                              eff_cmd == CMD_GET_PS2DATA_FAST);
+                            tx_mouse      <= mouse_has_pkt &&
+                                             (eff_cmd == CMD_GET_MOUSE_MOV ||
+                                              eff_cmd == CMD_GET_MOUSE_MOV_FAST);
                             bitcnt        <= 4'h1;   // 1 bit driven here
                             did_read      <= 1'b1;   // consume pending cmd at boundary
                             sstate        <= S_TX_BYTE;
@@ -943,15 +965,18 @@ module smc_x16 #(
                         // ACK/NAK only tells the slave whether to send a
                         // NEXT byte.  So pop/advance the source buffer in
                         // both cases; only the next-state differs.
+                        // Pop only what was actually sent (tx_kbd /
+                        // tx_mouse), never something that arrived during
+                        // the byte.
                         case (eff_cmd)
                             CMD_GET_KEYCODE,
                             CMD_GET_KEYCODE_FAST: begin
-                                if (!kfifo_empty) kbd_pop <= 1'b1;
+                                if (tx_kbd) kbd_pop <= 1'b1;
                             end
                             CMD_GET_MOUSE_MOV,
                             CMD_GET_MOUSE_MOV_FAST: begin
                                 if (mouse_rd_idx == 2'd3) begin
-                                    if (mouse_has_pkt) mouse_pop <= 1'b1;
+                                    if (tx_mouse) mouse_pop <= 1'b1;
                                     mouse_rd_idx <= 2'd0;
                                 end else begin
                                     mouse_rd_idx <= mouse_rd_idx + 2'd1;
@@ -959,10 +984,10 @@ module smc_x16 #(
                             end
                             CMD_GET_PS2DATA_FAST: begin
                                 if (ps2_rd_phase == 3'd0) begin
-                                    if (!kfifo_empty) kbd_pop <= 1'b1;
+                                    if (tx_kbd) kbd_pop <= 1'b1;
                                     ps2_rd_phase <= 3'd1;
                                 end else if (ps2_rd_phase == 3'd4) begin
-                                    if (mouse_has_pkt) mouse_pop <= 1'b1;
+                                    if (tx_mouse) mouse_pop <= 1'b1;
                                     ps2_rd_phase <= 3'd0;
                                 end else begin
                                     ps2_rd_phase <= ps2_rd_phase + 3'd1;
@@ -974,6 +999,17 @@ module smc_x16 #(
                         if (sda_q == 1'b0) begin
                             // ACK -> prepare next byte for back-to-back read.
                             tx_shift <= tx_byte_next;
+                            // what the next byte is: $43 phase 0 -> mouse
+                            // byte 0 (latch the packet); phase 4 -> a new
+                            // keycode; $21/$42 byte 3 -> a new read (0).
+                            tx_kbd   <= (eff_cmd == CMD_GET_PS2DATA_FAST) &&
+                                        (ps2_rd_phase == 3'd4) && !kfifo_empty;
+                            if (eff_cmd == CMD_GET_PS2DATA_FAST && ps2_rd_phase == 3'd0)
+                                tx_mouse <= mouse_has_pkt;
+                            else if ((eff_cmd == CMD_GET_MOUSE_MOV ||
+                                      eff_cmd == CMD_GET_MOUSE_MOV_FAST) &&
+                                     mouse_rd_idx == 2'd3)
+                                tx_mouse <= 1'b0;
                             bitcnt   <= 4'h0;
                             sstate   <= S_TX_BYTE;
                         end else begin
