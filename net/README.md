@@ -47,6 +47,7 @@ Three parts make it work:
 - **Writing:** `PRINT#` sends bytes as they are. There is no PETSCII conversion; use `CHR$(10)` and similar where a server wants ASCII line ends.
 - **Names:** host names, URLs and commands are converted to ASCII. Letters typed normally become lowercase, and shifted letters become uppercase. So `LOAD "HTTP://HOST/GAME.PRG",2` typed without shift asks the server for `game.prg`.
 - **Downloads:** `LOAD "HTTP://HOST/GAME.PRG",2` loads to BASIC's start, and `,2,1` loads to the file's own address. A load into banked RAM ($A000) continues into the next banks.
+  - Use `BANK n` to choose the first bank, as in `BANK 1:LOAD "HTTP://HOST/DATA.BIN",2,1`, and to read the banks with `PEEK` afterwards. BASIC uses its own bank setting for `LOAD`, `PEEK` and `POKE`, so `POKE 0,n` has no effect on them.
   - As on a C64, a direct-mode `LOAD ...,2,1` sets BASIC's end-of-program pointer to the end of the load. Type `NEW` before using BASIC variables again, or the next statement fails with `?OUT OF MEMORY`.
 - **HTTPS:** the helper uses Downloader's CA bundle (`Scripts/.config/downloader/cacert.pem`, kept current by update_all). Without it, it uses the system bundle.
 
