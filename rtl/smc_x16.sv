@@ -375,9 +375,72 @@ module smc_x16 #(
     wire        kfifo_empty = (kfifo_count == 5'd0);
     wire        kfifo_full  = (kfifo_count == 5'(KFIFO_DEPTH));
 
-    // ----- Mouse packet buffer (single 4-byte packet, has-data flag) -----
-    logic [7:0] mouse_pkt [0:3];
-    logic       mouse_has_pkt;
+    // ----- Mouse queue -----
+    // The KERNAL reads one packet per frame (~59.5/s) while MiSTer Main sends
+    // movement up to 62.5 times/s and button changes at once.  A single packet
+    // buffer therefore lost ~5% of all movement, and whole clicks whenever a
+    // program held the poll off.  Instead, packets with the same buttons are
+    // summed into the newest entry, and every button change gets its own entry,
+    // so presses and releases arrive in order and no movement is dropped.
+    // A read takes a snapshot of the oldest entry (mouse_pkt); the pop subtracts
+    // what was sent, so movement that arrives mid-read, or that exceeds the
+    // +-255 of one packet, stays queued for the next read.
+    localparam int MQ_DEPTH = 8;
+    logic        [2:0]  mq_btn [0:MQ_DEPTH-1];
+    logic signed [11:0] mq_dx  [0:MQ_DEPTH-1];
+    logic signed [11:0] mq_dy  [0:MQ_DEPTH-1];
+    logic signed [7:0]  mq_dw  [0:MQ_DEPTH-1];
+    logic [2:0] mq_rd_ptr, mq_wr_ptr;
+    logic [3:0] mq_count;
+    wire  [2:0] mq_tail       = mq_wr_ptr - 3'd1;    // newest entry
+    wire        mouse_has_pkt = (mq_count != 4'd0);
+
+    // Packet from the host, held until the queue takes it (never in the same
+    // clock as a pop; packets are at least five clocks apart).
+    logic               mi_valid;
+    logic        [2:0]  mi_btn;
+    logic signed [11:0] mi_dx, mi_dy;
+    logic signed [7:0]  mi_dw;
+
+    // The oldest entry as the packet it would be sent as.
+    logic signed [11:0] mhead_dx, mhead_dy;          // clamped to one packet
+    logic signed [7:0]  mhead_dw;
+    logic        [7:0]  mhead_pkt [0:3];
+
+    // The packet being read, and the movement in it.
+    logic        [7:0]  mouse_pkt [0:3];
+    logic signed [11:0] msent_dx, msent_dy;
+    logic signed [7:0]  msent_dw;
+    logic               mouse_flush;     // 1-cycle: the KERNAL turned the mouse on
+
+    function automatic logic signed [11:0] sat12(input logic signed [12:0] v);
+        sat12 = (v >  13'sd2047) ?  12'sd2047 :
+                (v < -13'sd2047) ? -12'sd2047 : v[11:0];
+    endfunction
+    function automatic logic signed [7:0] sat8(input logic signed [8:0] v);
+        sat8 = (v >  9'sd127) ?  8'sd127 :
+               (v < -9'sd127) ? -8'sd127 : v[7:0];
+    endfunction
+    function automatic logic signed [11:0] clamp255(input logic signed [11:0] v);
+        clamp255 = (v >  12'sd255) ?  12'sd255 :
+                   (v < -12'sd255) ? -12'sd255 : v;
+    endfunction
+
+    always_comb begin
+        mhead_dx = clamp255(mq_dx[mq_rd_ptr]);
+        mhead_dy = clamp255(mq_dy[mq_rd_ptr]);
+        mhead_dw = (mq_dw[mq_rd_ptr] >  8'sd7) ?  8'sd7 :
+                   (mq_dw[mq_rd_ptr] < -8'sd8) ? -8'sd8 : mq_dw[mq_rd_ptr];
+        mhead_pkt[0] = {2'b00, mhead_dy[11], mhead_dx[11], 1'b1, mq_btn[mq_rd_ptr]};
+        mhead_pkt[1] = mhead_dx[7:0];
+        mhead_pkt[2] = mhead_dy[7:0];
+        mhead_pkt[3] = {4'h0, mhead_dw[3:0]};
+    end
+
+    // What a pop leaves in the oldest entry.
+    wire signed [11:0] mleft_dx = mq_dx[mq_rd_ptr] - msent_dx;
+    wire signed [11:0] mleft_dy = mq_dy[mq_rd_ptr] - msent_dy;
+    wire signed [7:0]  mleft_dw = mq_dw[mq_rd_ptr] - msent_dw;
 
     // ----- Joystick state (latest STATE byte per stick) -----
     logic [7:0] joy_a, joy_b;
@@ -475,9 +538,14 @@ module smc_x16 #(
             kfifo_count   <= 5'd0;
             kfifo_rd_ptr  <= 4'd0;
             kfifo_wr_ptr  <= 4'd0;
-            mouse_has_pkt <= 1'b0;
-            mouse_pkt[0]  <= 8'h00; mouse_pkt[1] <= 8'h00;
-            mouse_pkt[2]  <= 8'h00; mouse_pkt[3] <= 8'h00;
+            mq_count      <= 4'd0;
+            mq_rd_ptr     <= 3'd0;
+            mq_wr_ptr     <= 3'd0;
+            mi_valid      <= 1'b0;
+            mi_btn        <= 3'd0;
+            mi_dx         <= 12'sd0;
+            mi_dy         <= 12'sd0;
+            mi_dw         <= 8'sd0;
             joy_a         <= 8'h00;
             joy_b         <= 8'h00;
             joy_b_seen    <= 1'b0;
@@ -513,13 +581,47 @@ module smc_x16 #(
                 kfifo_wr_ptr        <= kfifo_wr_ptr + 4'd1;
             end
 
-            // ---- Push mouse packet ----
+            // ---- Mouse queue: flush, pop, or take the held packet ----
+            if (mouse_flush) begin
+                mq_count  <= 4'd0;
+                mq_rd_ptr <= 3'd0;
+                mq_wr_ptr <= 3'd0;
+            end
+            else if (mouse_pop) begin
+                if (mleft_dx == 0 && mleft_dy == 0 && mleft_dw == 0) begin
+                    mq_rd_ptr <= mq_rd_ptr + 3'd1;
+                    mq_count  <= mq_count - 4'd1;
+                end else begin
+                    mq_dx[mq_rd_ptr] <= mleft_dx;
+                    mq_dy[mq_rd_ptr] <= mleft_dy;
+                    mq_dw[mq_rd_ptr] <= mleft_dw;
+                end
+            end
+            else if (mi_valid) begin
+                mi_valid <= 1'b0;
+                if (mouse_has_pkt &&
+                    (mi_btn == mq_btn[mq_tail] || mq_count == 4'(MQ_DEPTH))) begin
+                    // same buttons, or no room: add to the newest entry (when
+                    // full it takes the latest buttons, so none stays stuck)
+                    mq_btn[mq_tail] <= mi_btn;
+                    mq_dx[mq_tail]  <= sat12(mq_dx[mq_tail] + mi_dx);
+                    mq_dy[mq_tail]  <= sat12(mq_dy[mq_tail] + mi_dy);
+                    mq_dw[mq_tail]  <= sat8(mq_dw[mq_tail] + mi_dw);
+                end else begin
+                    mq_btn[mq_wr_ptr] <= mi_btn;
+                    mq_dx[mq_wr_ptr]  <= mi_dx;
+                    mq_dy[mq_wr_ptr]  <= mi_dy;
+                    mq_dw[mq_wr_ptr]  <= mi_dw;
+                    mq_wr_ptr         <= mq_wr_ptr + 3'd1;
+                    mq_count          <= mq_count + 4'd1;
+                end
+            end
             if (push_mouse) begin
-                mouse_pkt[0]  <= u_mouse_s;
-                mouse_pkt[1]  <= u_mouse_dx;
-                mouse_pkt[2]  <= u_mouse_dy;
-                mouse_pkt[3]  <= uart_byte;
-                mouse_has_pkt <= 1'b1;
+                mi_valid <= 1'b1;
+                mi_btn   <= u_mouse_s[2:0];
+                mi_dx    <= {{4{u_mouse_s[4]}}, u_mouse_dx};
+                mi_dy    <= {{4{u_mouse_s[5]}}, u_mouse_dy};
+                mi_dw    <= {{4{uart_byte[3]}}, uart_byte[3:0]};
             end
 
             // ---- Latch joystick state ----
@@ -539,8 +641,6 @@ module smc_x16 #(
             // 4-bit rd_ptr naturally wraps 15 -> 0.
             if (kbd_pop && !kfifo_empty)
                 kfifo_rd_ptr <= kfifo_rd_ptr + 4'd1;
-
-            if (mouse_pop) mouse_has_pkt <= 1'b0;
         end
     end
 
@@ -645,12 +745,13 @@ module smc_x16 #(
 
             CMD_GET_MOUSE_MOV,
             CMD_GET_MOUSE_MOV_FAST:
-                tx_byte_pre = mouse_has_pkt ? mouse_pkt[mouse_rd_idx] : 8'h00;
+                tx_byte_pre = !mouse_has_pkt         ? 8'h00 :
+                              (mouse_rd_idx == 2'd0) ? mhead_pkt[0] : mouse_pkt[mouse_rd_idx];
 
             CMD_GET_PS2DATA_FAST: begin
                 case (ps2_rd_phase)
                     3'd0:    tx_byte_pre = kfifo_empty ? 8'h00 : kfifo[kfifo_rd_ptr];
-                    3'd1:    tx_byte_pre = mouse_has_pkt ? mouse_pkt[0] : 8'h00;
+                    3'd1:    tx_byte_pre = mouse_has_pkt ? mhead_pkt[0] : 8'h00;
                     3'd2:    tx_byte_pre = mouse_has_pkt ? mouse_pkt[1] : 8'h00;
                     3'd3:    tx_byte_pre = mouse_has_pkt ? mouse_pkt[2] : 8'h00;
                     default: tx_byte_pre = mouse_has_pkt ? mouse_pkt[3] : 8'h00;
@@ -715,7 +816,7 @@ module smc_x16 #(
 
             CMD_GET_PS2DATA_FAST: begin
                 case (ps2_rd_phase)
-                    3'd0:    tx_byte_next = mouse_has_pkt ? mouse_pkt[0] : 8'h00;
+                    3'd0:    tx_byte_next = mouse_has_pkt ? mhead_pkt[0] : 8'h00;
                     3'd1:    tx_byte_next = tx_mouse ? mouse_pkt[1] : 8'h00;
                     3'd2:    tx_byte_next = tx_mouse ? mouse_pkt[2] : 8'h00;
                     3'd3:    tx_byte_next = tx_mouse ? mouse_pkt[3] : 8'h00;
@@ -755,6 +856,12 @@ module smc_x16 #(
             tx_mouse        <= 1'b0;
             kbd_pop         <= 1'b0;
             mouse_pop       <= 1'b0;
+            mouse_flush     <= 1'b0;
+            mouse_pkt[0]    <= 8'h00; mouse_pkt[1] <= 8'h00;
+            mouse_pkt[2]    <= 8'h00; mouse_pkt[3] <= 8'h00;
+            msent_dx        <= 12'sd0;
+            msent_dy        <= 12'sd0;
+            msent_dw        <= 8'sd0;
             power_off_req   <= 1'b0;
             i2c_reset_req   <= 1'b0;
             i2c_nmi_req     <= 1'b0;
@@ -772,6 +879,7 @@ module smc_x16 #(
             // Default: clear 1-cycle pulses.
             kbd_pop   <= 1'b0;
             mouse_pop <= 1'b0;
+            mouse_flush <= 1'b0;
             // The system requests are 1-cycle pulses too (the parent
             // edge-detects/stretches them into reset / NMI actions); sticky
             // levels would allow only ONE NMI ever per power cycle.
@@ -868,6 +976,11 @@ module smc_x16 #(
                             tx_mouse      <= mouse_has_pkt &&
                                              (eff_cmd == CMD_GET_MOUSE_MOV ||
                                               eff_cmd == CMD_GET_MOUSE_MOV_FAST);
+                            mouse_pkt[0] <= mhead_pkt[0]; mouse_pkt[1] <= mhead_pkt[1];
+                            mouse_pkt[2] <= mhead_pkt[2]; mouse_pkt[3] <= mhead_pkt[3];
+                            msent_dx     <= mhead_dx;
+                            msent_dy     <= mhead_dy;
+                            msent_dw     <= mhead_dw;
                             bitcnt        <= 4'h1;   // 1 bit driven here
                             did_read      <= 1'b1;   // consume pending cmd at boundary
                             sstate        <= S_TX_BYTE;
@@ -913,7 +1026,13 @@ module smc_x16 #(
                                 CMD_KBD_CMD1,
                                 CMD_KBD_CMD2:           kbd_status_r    <= 8'hFA; // pretend ok
                                 CMD_SET_MOUSE_ID:       mouse_req_id_r  <= shift;
-                                CMD_SET_DFLT_READ_OP:   default_request <= shift;
+                                CMD_SET_DFLT_READ_OP: begin
+                                    default_request <= shift;
+                                    // mouse switched on: forget what it did
+                                    // while nobody was reading it
+                                    mouse_flush <= (shift == CMD_GET_PS2DATA_FAST) &&
+                                                   (default_request != CMD_GET_PS2DATA_FAST);
+                                end
                                 CMD_BOOTLDR_START:      /* ignore */ ;
                                 CMD_SET_FLASH_PAGE:     flash_page_r    <= shift;
                                 CMD_WRITE_FLASH:        /* ignore */ ;
@@ -1004,9 +1123,14 @@ module smc_x16 #(
                             // keycode; $21/$42 byte 3 -> a new read (0).
                             tx_kbd   <= (eff_cmd == CMD_GET_PS2DATA_FAST) &&
                                         (ps2_rd_phase == 3'd4) && !kfifo_empty;
-                            if (eff_cmd == CMD_GET_PS2DATA_FAST && ps2_rd_phase == 3'd0)
+                            if (eff_cmd == CMD_GET_PS2DATA_FAST && ps2_rd_phase == 3'd0) begin
                                 tx_mouse <= mouse_has_pkt;
-                            else if ((eff_cmd == CMD_GET_MOUSE_MOV ||
+                                mouse_pkt[0] <= mhead_pkt[0]; mouse_pkt[1] <= mhead_pkt[1];
+                                mouse_pkt[2] <= mhead_pkt[2]; mouse_pkt[3] <= mhead_pkt[3];
+                                msent_dx     <= mhead_dx;
+                                msent_dy     <= mhead_dy;
+                                msent_dw     <= mhead_dw;
+                            end else if ((eff_cmd == CMD_GET_MOUSE_MOV ||
                                       eff_cmd == CMD_GET_MOUSE_MOV_FAST) &&
                                      mouse_rd_idx == 2'd3)
                                 tx_mouse <= 1'b0;

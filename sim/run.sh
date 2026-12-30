@@ -259,6 +259,12 @@ case "${1:-both}" in
     vlog -quiet -sv ../rtl/smc_x16.sv tb_smcrace.v
     vsim -c -do "run -all; quit -f" tb_smcrace 2>&1 | grep -E "RACE|Error|Fatal"
     exit 0 ;;
+  smcmouse)
+    # No lost mouse input (2026-12-30): movement is summed and button changes
+    # are queued until the KERNAL reads them, whatever the timing.
+    vlog -quiet -sv ../rtl/smc_x16.sv tb_smcmouse.v
+    vsim -c -do "run -all; quit -f" tb_smcmouse 2>&1 | grep -E "MQ|Error|Fatal"
+    exit 0 ;;
   wai)
     # WAI/STP (2026-07-07): P65C816 native + r65c02 wai_shim control build.
     # (bare r65c02 without the shim documented-fails: $CB/$DB = 1-cycle NOPs)
