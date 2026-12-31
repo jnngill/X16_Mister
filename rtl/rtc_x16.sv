@@ -69,8 +69,12 @@ module rtc_x16 #(
     // ======================================================================
     // Time registers + 1 Hz tick + HPS sync
     // ======================================================================
-    logic [7:0] r_sec, r_min, r_hour, r_date, r_month, r_year;  // BCD
-    logic [2:0] r_wkday;                                        // 1-7
+    // No reset: like the battery-backed chip, the clock runs on through an X16
+    // reset.  (hps_io's time arrives when the core loads, so clearing the
+    // registers in a reset would lose it.)
+    logic [7:0] r_sec  = 8'h00, r_min   = 8'h00, r_hour = 8'h00;  // BCD
+    logic [7:0] r_date = 8'h01, r_month = 8'h01, r_year = 8'h00;
+    logic [2:0] r_wkday = 3'd1;                                   // 1-7
     logic       st = 1'b1;              // RTCSEC bit 7 (oscillator enable)
     logic       cpu_set = 1'b0;         // CPU owns the clock; ignore HPS
 
@@ -85,7 +89,9 @@ module rtc_x16 #(
         bcd_inc = (v[3:0] == 4'd9) ? {v[7:4] + 4'd1, 4'd0} : v + 8'd1;
     endfunction
     // year % 4 == 0 (2000-2099: every %4 year is a leap year)
-    wire leap = (({1'b0, r_year[5:4]} + r_year[1:0]) & 2'b11) == 2'b00;
+    // (10*tens + ones) % 4 = (2*tens + ones) % 4
+    wire [1:0] ymod4 = {r_year[4], 1'b0} + r_year[1:0];
+    wire       leap  = ymod4 == 2'b00;
     // days in current month, BCD
     logic [7:0] dim;
     always_comb begin
@@ -104,59 +110,52 @@ module rtc_x16 #(
     logic [2:0] twaddr;
     logic [7:0] twdata;
 
-    always_ff @(posedge clk or negedge reset_n) begin
-        if (!reset_n) begin
-            // (power-up defaults; a HPS sync normally lands within a minute)
-            r_sec <= 8'h00; r_min <= 8'h00; r_hour <= 8'h00; r_wkday <= 3'd1;
-            r_date <= 8'h01; r_month <= 8'h01; r_year <= 8'h00;
-            st <= 1'b1; cpu_set <= 1'b0; div1hz <= 23'd0;
-        end else begin
-            if (tick) div1hz <= sec_tick ? 23'd0 : div1hz + 23'd1;
+    always_ff @(posedge clk) begin
+        if (tick) div1hz <= sec_tick ? 23'd0 : div1hz + 23'd1;
 
-            if (twr) begin
-                cpu_set <= 1'b1;
-                case (twaddr)
-                    3'd0: begin
-                        r_sec  <= {1'b0, twdata[6:0]};
-                        st     <= twdata[7];
-                        div1hz <= 23'd0;   // MCP-like: writing SEC restarts
-                    end                    // the divider chain
-                    3'd1: r_min   <= twdata;
-                    3'd2: r_hour  <= twdata & 8'h3F;
-                    3'd3: r_wkday <= twdata[2:0];
-                    3'd4: r_date  <= twdata;
-                    3'd5: r_month <= twdata & 8'h1F;
-                    default: r_year <= twdata;
-                endcase
-            end else if (hps_update && !cpu_set) begin
-                r_sec   <= hps_rtc[7:0];
-                r_min   <= hps_rtc[15:8];
-                r_hour  <= hps_rtc[23:16];
-                r_date  <= hps_rtc[31:24];
-                r_month <= hps_rtc[39:32];
-                r_year  <= hps_rtc[47:40];
-                r_wkday <= hps_rtc[50:48] + 3'd1;     // Linux 0-6 -> 1-7
-                st      <= 1'b1;
-            end else if (sec_tick && st) begin
-                if (r_sec != 8'h59) r_sec <= bcd_inc(r_sec);
+        if (twr) begin
+            cpu_set <= 1'b1;
+            case (twaddr)
+                3'd0: begin
+                    r_sec  <= {1'b0, twdata[6:0]};
+                    st     <= twdata[7];
+                    div1hz <= 23'd0;   // MCP-like: writing SEC restarts
+                end                    // the divider chain
+                3'd1: r_min   <= twdata;
+                3'd2: r_hour  <= twdata & 8'h3F;
+                3'd3: r_wkday <= twdata[2:0];
+                3'd4: r_date  <= twdata;
+                3'd5: r_month <= twdata & 8'h1F;
+                default: r_year <= twdata;
+            endcase
+        end else if (hps_update && !cpu_set) begin
+            r_sec   <= hps_rtc[7:0];
+            r_min   <= hps_rtc[15:8];
+            r_hour  <= hps_rtc[23:16];
+            r_date  <= hps_rtc[31:24];
+            r_month <= hps_rtc[39:32];
+            r_year  <= hps_rtc[47:40];
+            r_wkday <= hps_rtc[50:48] + 3'd1;     // Linux 0-6 -> 1-7
+            st      <= 1'b1;
+        end else if (sec_tick && st) begin
+            if (r_sec != 8'h59) r_sec <= bcd_inc(r_sec);
+            else begin
+                r_sec <= 8'h00;
+                if (r_min != 8'h59) r_min <= bcd_inc(r_min);
                 else begin
-                    r_sec <= 8'h00;
-                    if (r_min != 8'h59) r_min <= bcd_inc(r_min);
+                    r_min <= 8'h00;
+                    if (r_hour != 8'h23) r_hour <= bcd_inc(r_hour);
                     else begin
-                        r_min <= 8'h00;
-                        if (r_hour != 8'h23) r_hour <= bcd_inc(r_hour);
+                        r_hour  <= 8'h00;
+                        r_wkday <= (r_wkday == 3'd7) ? 3'd1 : r_wkday + 3'd1;
+                        if (r_date != dim) r_date <= bcd_inc(r_date);
                         else begin
-                            r_hour  <= 8'h00;
-                            r_wkday <= (r_wkday == 3'd7) ? 3'd1 : r_wkday + 3'd1;
-                            if (r_date != dim) r_date <= bcd_inc(r_date);
+                            r_date <= 8'h01;
+                            if (r_month != 8'h12) r_month <= bcd_inc(r_month);
                             else begin
-                                r_date <= 8'h01;
-                                if (r_month != 8'h12) r_month <= bcd_inc(r_month);
-                                else begin
-                                    r_month <= 8'h01;
-                                    r_year  <= (r_year == 8'h99) ? 8'h00
-                                                                 : bcd_inc(r_year);
-                                end
+                                r_month <= 8'h01;
+                                r_year  <= (r_year == 8'h99) ? 8'h00
+                                                             : bcd_inc(r_year);
                             end
                         end
                     end

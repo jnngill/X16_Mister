@@ -15,10 +15,15 @@
 // then presents bit 0 (B); each CLK rising edge advances to the next bit.
 // Wire order, ACTIVE LOW: B,Y,Select,Start,Up,Down,Left,Right,A,X,L,R,
 // then ID = 1111 (standard pad) and eight 0 bits (byte 2 = $00 = present;
-// an absent pad would read all 1s, which is what the undriven PA4/PA5
-// lines return for pads 3/4).
+// an absent pad reads all 1s).
+//
+// HOTPLUG = 1: the pad reads as absent until its first button press, so
+// software does not see pads nobody is using.  MiSTer gives out its player
+// numbers the same way.  Once seen, a pad stays through an X16 reset.
 //============================================================================
-module snes_pad (
+module snes_pad #(
+    parameter bit HOTPLUG = 1'b0
+) (
     input  logic        clk,          // cpu_clk
     input  logic        reset_n,
     input  logic [11:0] joy,          // MiSTer joystick (active high)
@@ -26,8 +31,12 @@ module snes_pad (
     input  logic        jclk,         // VIA1 PA3
     output logic        data
 );
+    logic seen = 1'b0;                            // no reset on purpose
+    always_ff @(posedge clk) if (|joy) seen <= 1'b1;
+    wire  absent = HOTPLUG & ~seen;
+
     // 24-bit report, shifted out MSB first
-    wire [23:0] report = {
+    wire [23:0] report = absent ? 24'hFFFFFF : {
         ~joy[5],  ~joy[7],  ~joy[10], ~joy[11],   // B  Y  Select Start
         ~joy[3],  ~joy[2],  ~joy[1],  ~joy[0],    // Up Down Left Right
         ~joy[4],  ~joy[6],  ~joy[8],  ~joy[9],    // A  X  L  R
@@ -44,7 +53,7 @@ module snes_pad (
         end else begin
             jclk_d <= jclk;
             if (latch)                  sr <= report;           // load while latch high
-            else if (jclk & ~jclk_d)    sr <= {sr[22:0], 1'b0}; // shift on CLK rising
+            else if (jclk & ~jclk_d)    sr <= {sr[22:0], absent}; // shift on CLK rising
         end
     end
 

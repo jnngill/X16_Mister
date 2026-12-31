@@ -83,6 +83,15 @@ module tb_periph;
         .joy(joy), .latch(p_latch), .jclk(p_jclk), .data(p_data)
     );
 
+    // Pads 3/4: absent (all 1s) until first used, then present, also after a reset
+    reg  [11:0] joy_h = 12'h000;
+    wire        h_data;
+    reg  [23:0] rxh;
+    snes_pad #(.HOTPLUG(1'b1)) u_padh (
+        .clk(cclk), .reset_n(crst_n),
+        .joy(joy_h), .latch(p_latch), .jclk(p_jclk), .data(h_data)
+    );
+
     task pad_scan;   // returns 24 bits in rxbits, MSB = first bit read
         begin
             // latch pulse while clk high (KERNAL: latch+clk high, then low)
@@ -92,6 +101,7 @@ module tb_periph;
             for (bi = 0; bi < 24; bi = bi + 1) begin
                 p_jclk = 0; repeat (2) @(posedge cclk);
                 rxbits = {rxbits[22:0], p_data};   // read while clk low
+                rxh    = {rxh[22:0], h_data};
                 p_jclk = 1; repeat (2) @(posedge cclk);
             end
         end
@@ -104,6 +114,13 @@ module tb_periph;
                           ~j[4], ~j[6], ~j[8],  ~j[9],
                           4'b1111, 8'b0 };
     endfunction
+
+    task hot_check(input [23:0] e, input [255:0] what); begin
+        if (rxh !== e) begin
+            $display("[PAD ] FAIL hotplug %0s: got %06x exp %06x", what, rxh, e);
+            errors = errors + 1;
+        end
+    end endtask
 
     task pad_test;
         begin
@@ -120,6 +137,13 @@ module tb_periph;
                 $display("[PAD ] FAIL mixed: got %06x exp %06x", rxbits, expect_report(joy));
                 errors = errors + 1;
             end
+            hot_check(24'hFFFFFF, "unused = absent");
+            joy_h = 12'b0000_0001_0001;            // first press
+            pad_scan; hot_check(expect_report(joy_h), "first press");
+            joy_h = 12'h000;
+            pad_scan; hot_check(expect_report(12'h000), "released = present");
+            crst_n = 0; repeat (4) @(posedge cclk); crst_n = 1;
+            pad_scan; hot_check(expect_report(12'h000), "present after reset");
             $display("[PAD ] done (report=%06x)", rxbits);
         end
     endtask
@@ -300,6 +324,7 @@ module tb_periph;
         end
     end endtask
 
+    integer yy;
     task rtc_test; begin
         // HPS wall clock arrives: 2024-02-28 (leap yr) 21:59:23, wday=3(Wed)
         hps_rtc[63:0] <= {8'h40, 5'd0, 3'd3, 8'h24, 8'h02, 8'h28, 8'h21, 8'h59, 8'h23};
@@ -314,6 +339,20 @@ module tb_periph;
         rtc_check(8'h05, 8'h02, "month");
         rtc_check(8'h06, 8'h24, "year");
         rtc_check(8'h5F, 8'hFF, "checksum guard");
+
+        // an X16 reset must not lose the time (the MiSTer sends it only once),
+        // and the seconds go on during and after it
+        crst_n = 0; repeat (RTC_HZ) @(posedge cclk); crst_n = 1;
+        repeat (10) @(posedge cclk);
+        rtc_read(8'h00);
+        if (rdb < 8'hA4 || rdb > 8'hA7) begin
+            $display("[RTC ] FAIL sec after reset = %02x", rdb); errors = errors + 1; end
+        rtc_check(8'h01, 8'h59, "min after reset");
+        rtc_check(8'h02, 8'h21, "hour after reset");
+        rtc_check(8'h03, 8'h2C, "wkday after reset");
+        rtc_check(8'h04, 8'h28, "date after reset");
+        rtc_check(8'h05, 8'h02, "month after reset");
+        rtc_check(8'h06, 8'h24, "year after reset");
 
         // NVRAM multi-byte write $40.. then auto-increment read-back
         i2c_start; i2c_wbyte({7'h6F, 1'b0}); i2c_wbyte(8'h40);
@@ -337,7 +376,10 @@ module tb_periph;
         i2c_start; i2c_wbyte({7'h6F, 1'b0}); i2c_wbyte(8'h00);
         i2c_wbyte(8'hD9); i2c_stop;             // sec=59, ST=1 (start)
 
-        // a HPS update must now be IGNORED (CPU owns the clock)
+        // a HPS update must now be IGNORED (CPU owns the clock), also when an
+        // X16 reset came between
+        crst_n = 0; repeat (20) @(posedge cclk); crst_n = 1;
+        repeat (5) @(posedge cclk);
         hps_rtc[64] <= ~hps_rtc[64];
 
         // wait 2.2 "seconds": tick1 = midnight rollover, tick2 -> :01
@@ -349,6 +391,18 @@ module tb_periph;
         rtc_check(8'h04, 8'h01, "date -> 01");
         rtc_check(8'h05, 8'h03, "month -> March (non-leap Feb)");
         rtc_check(8'h06, 8'h23, "year kept");
+
+        // February's length in every year 2000-2099
+        for (yy = 0; yy < 100; yy = yy + 1) begin
+            force u_rtc.r_month = 8'h02;
+            force u_rtc.r_year  = {4'(yy / 10), 4'(yy % 10)};
+            #1;
+            if (u_rtc.dim !== ((yy % 4 == 0) ? 8'h29 : 8'h28)) begin
+                $display("[RTC ] FAIL Feb 20%02d has %02x days", yy, u_rtc.dim);
+                errors = errors + 1;
+            end
+        end
+        release u_rtc.r_month; release u_rtc.r_year;
         $display("[RTC ] done");
     end endtask
 

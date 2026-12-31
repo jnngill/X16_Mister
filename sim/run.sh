@@ -246,6 +246,14 @@ case "${1:-both}" in
          ../rtl/rtc_x16.sv ../vera/fpga/source/audio/dacif.v tb_periph.v
     vsim -c -do "run -all; quit -f" tb_periph 2>&1 | grep -E "I2S|PAD|MOUS|KEYQ|TPM|RTC|TBC|Error|Fatal"
     exit 0 ;;
+  vopt)
+    # OSD "Video" page: aspect ratio / whole-number scaling handed to the scaler
+    # (the FPGA powers registers up as 0; the simulator needs to be told)
+    sed -E 's/^(\s*)reg(\s+\[3:0\]\s+)cnt;/\1static reg\2cnt = 0;/' ../sys/video_freak.sv > vopt_freak.sv
+    sed -E 's/^reg run;/reg run = 0;/' ../sys/math.sv > vopt_math.sv
+    vlog -quiet -sv vopt_math.sv vopt_freak.sv tb_vopt.v
+    vsim -c -do "run -all; quit -f" tb_vopt 2>&1 | grep -E "VOPT|Error|Fatal"
+    exit 0 ;;
   cart)
     # Cart RAM save-back (2026-07-07): SC2 image -> restore via loader port
     # (16 KB multi-block), dirty-sector-only save via the bk_* read port.

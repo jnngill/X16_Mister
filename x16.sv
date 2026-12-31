@@ -110,9 +110,19 @@ module emu
     // crt_restoring.  mem_reset_n excludes it, so SDRAM (HiRAM + cart) survives.
     wire sd_remount_hold;
 
+    // OSD "Reset" (status[9] pulses): the same stretched reset.
+    reg  [1:0] osd_rst_sync    = 2'b00;
+    reg  [7:0] osd_rst_stretch = 8'd0;
+    always @(posedge cpu_clk) begin
+        osd_rst_sync <= {osd_rst_sync[0], status[9]};
+        if (osd_rst_sync[1])              osd_rst_stretch <= 8'd255;
+        else if (osd_rst_stretch != 8'd0) osd_rst_stretch <= osd_rst_stretch - 8'd1;
+    end
+    wire osd_reset_hold = (osd_rst_stretch != 8'd0);
+
     wire sys_rst_n = ~RESET & pll_locked & ~rom_loading & ~cart_loading
                    & ~smc_reset_hold & ~crt_restoring & ~cpusel_reset_hold
-                   & ~sd_remount_hold;
+                   & ~sd_remount_hold & ~osd_reset_hold;
 
     // Memory-side reset: excludes the download holds -- ext_ram_sdram must
     // stay ALIVE (refresh + loader port) while the cart streams into SDRAM
@@ -160,6 +170,12 @@ module emu
         "O[4],Cart mount,RAM,Typed;", // status[4]: how "Mount Cart" (SC2) reads the image -- 0=RAM (raw all-RAM image, every bank 32-255 writable, persistent dirty-sector save-back), 1=Typed (parse the X16 .crt header for per-bank ROM/RAM/NVRAM, volatile)
         "O[3],Cart Banks 32+,By Cart,All RAM;", // status[3]: 0=By Cart (per-bank ROM/RAM from the mount's mask; no cart = ROM), 1=All RAM (force every cart bank 32-255 writable regardless, no cart needed)
         "-;",
+        "P1,Video;",
+        "P1O[11:10],Aspect Ratio,Original,Full Screen,[ARC1],[ARC2];",
+        "P1O[12],Scale,Normal,Integer;",             // whole-number scaling (HDMI)
+        "P1O[14:13],Scanlines,Off,25%,50%,75%;",
+        "-;",
+        "R[9],Reset;",            // status[9] pulse -> osd_reset_hold
         "J1,A,B,X,Y,L,R,Select,Start;",  // SNES pad buttons -> joy[4..11]
         "V,v1.4"
     };
@@ -170,7 +186,7 @@ module emu
     wire [10:0]  ps2_key;
     wire [24:0]  ps2_mouse;
     wire [15:0]  ps2_mouse_ext;   // [7:0] wheel delta (signed), [15:8] btns 4/5
-    wire [31:0]  joystick_0, joystick_1;
+    wire [31:0]  joystick_0, joystick_1, joystick_2, joystick_3;
     wire [64:0]  hps_rtc;
     wire         ioctl_download;
     wire         ioctl_wr;
@@ -222,6 +238,8 @@ module emu
         .ps2_mouse_ext     (ps2_mouse_ext),
         .joystick_0        (joystick_0),
         .joystick_1        (joystick_1),
+        .joystick_2        (joystick_2),
+        .joystick_3        (joystick_3),
         .RTC               (hps_rtc),
         .ioctl_download    (ioctl_download),
         .ioctl_wr          (ioctl_wr),
@@ -1323,19 +1341,22 @@ module emu
     );
 
     // SNES controllers (r49 joystick.s pinout): PA2 = LATCH, PA3 = CLK
-    // (outputs, both pads), PA7 = pad #1 DATA, PA6 = pad #2 DATA, PA5/PA4 =
-    // pads #3/#4 (not populated -> read 1 = "absent", like open lines).
-    // MiSTer pads arrive on hps_io joystick_0/1 (100 MHz domain, quasi-static
+    // (outputs, all pads), PA7..PA4 = pad #1..#4 DATA.  Pads #3/#4 read as
+    // absent until they are first used (HOTPLUG).
+    // MiSTer pads arrive on hps_io joystick_0..3 (100 MHz domain, quasi-static
     // button levels) -> 2-FF sync into cpu_clk.
     reg [11:0] joy0_s1, joy0_s2, joy1_s1, joy1_s2;
+    reg [11:0] joy2_s1, joy2_s2, joy3_s1, joy3_s2;
     always @(posedge cpu_clk) begin
         joy0_s1 <= joystick_0[11:0];  joy0_s2 <= joy0_s1;
         joy1_s1 <= joystick_1[11:0];  joy1_s2 <= joy1_s1;
+        joy2_s1 <= joystick_2[11:0];  joy2_s2 <= joy2_s1;
+        joy3_s1 <= joystick_3[11:0];  joy3_s2 <= joy3_s1;
     end
 
     wire snes_latch = via1_pa_out[2] | ~via1_pa_oe[2];   // pulled up when undriven
     wire snes_clk   = via1_pa_out[3] | ~via1_pa_oe[3];
-    wire snes_data1, snes_data2;
+    wire snes_data1, snes_data2, snes_data3, snes_data4;
 
     snes_pad u_pad1 (
         .clk(cpu_clk), .reset_n(cpu_reset_n),
@@ -1345,12 +1366,20 @@ module emu
         .clk(cpu_clk), .reset_n(cpu_reset_n),
         .joy(joy1_s2), .latch(snes_latch), .jclk(snes_clk), .data(snes_data2)
     );
+    snes_pad #(.HOTPLUG(1'b1)) u_pad3 (
+        .clk(cpu_clk), .reset_n(cpu_reset_n),
+        .joy(joy2_s2), .latch(snes_latch), .jclk(snes_clk), .data(snes_data3)
+    );
+    snes_pad #(.HOTPLUG(1'b1)) u_pad4 (
+        .clk(cpu_clk), .reset_n(cpu_reset_n),
+        .joy(joy3_s2), .latch(snes_latch), .jclk(snes_clk), .data(snes_data4)
+    );
 
     assign via1_pa_in[0]   = bus_sda;
     assign via1_pa_in[1]   = bus_scl;
     assign via1_pa_in[3:2] = via1_pa_out[3:2] | ~via1_pa_oe[3:2];
-    assign via1_pa_in[4]   = 1'b1;          // pad #4 absent
-    assign via1_pa_in[5]   = 1'b1;          // pad #3 absent
+    assign via1_pa_in[4]   = snes_data4;    // pad #4
+    assign via1_pa_in[5]   = snes_data3;    // pad #3
     assign via1_pa_in[6]   = snes_data2;    // pad #2
     assign via1_pa_in[7]   = snes_data1;    // pad #1
     assign via1_pb_in[7:6] = 2'b11;
@@ -1747,18 +1776,42 @@ module emu
     wire  [3:0] a_b  = bmp_master_en ? vdl[3:0]  : vera_b;
 
     wire use_bmp = bmp_active & ~(bmp_passthru & a_op);
-    assign VGA_R       = use_bmp ? {bmp_r, bmp_r} : {a_r, a_r};
-    assign VGA_G       = use_bmp ? {bmp_g, bmp_g} : {a_g, a_g};
-    assign VGA_B       = use_bmp ? {bmp_b, bmp_b} : {a_b, a_b};
+    // OSD "Video" page (status is quasi-static; 2FF into pix_clk)
+    reg [4:0] vopt_s1 = 5'd0, vopt = 5'd0;
+    always @(posedge pix_clk) begin vopt_s1 <= status[14:10]; vopt <= vopt_s1; end
+    wire [1:0] opt_ar  = vopt[1:0];
+    wire       opt_int = vopt[2];
+    wire [1:0] opt_sl  = vopt[4:3];
+
+    assign {VGA_R, VGA_G, VGA_B} = use_bmp
+                       ? {bmp_r, bmp_r, bmp_g, bmp_g, bmp_b, bmp_b}
+                       : {a_r, a_r, a_g, a_g, a_b, a_b};
     assign VGA_HS      = a_hs;
     assign VGA_VS      = a_vs;
     assign VGA_DE      = a_de;
+    assign VGA_SL      = opt_sl;    // sys_top dims every second line (VGA + HDMI)
+
+    // Aspect ratio and whole-number scaling (HDMI).  Full Screen has no shape
+    // to keep, so Scale is ignored there.
+    video_freak u_freak (
+        .CLK_VIDEO  (pix_clk),
+        .CE_PIXEL   (1'b1),
+        .VGA_VS     (VGA_VS),
+        .HDMI_WIDTH (HDMI_WIDTH),
+        .HDMI_HEIGHT(HDMI_HEIGHT),
+        .VGA_DE     (),                       // no cropping
+        .VIDEO_ARX  (VIDEO_ARX),
+        .VIDEO_ARY  (VIDEO_ARY),
+        .VGA_DE_IN  (VGA_DE),
+        .ARX        (opt_ar == 2'd0 ? 12'd4 : {10'd0, opt_ar} - 12'd1),
+        .ARY        (opt_ar == 2'd0 ? 12'd3 : 12'd0),
+        .CROP_SIZE  (12'd0),
+        .CROP_OFF   (5'd0),
+        .SCALE      ((opt_int && opt_ar != 2'd1) ? 3'd2 : 3'd0)
+    );
     assign VGA_F1      = 1'b0;
-    assign VGA_SL      = 2'b00;
     assign VGA_SCALER  = 1'b0;
     assign VGA_DISABLE = 1'b0;
-    assign VIDEO_ARX   = 13'd4;
-    assign VIDEO_ARY   = 13'd3;
     assign HDMI_FREEZE    = 1'b0;
     assign HDMI_BLACKOUT  = 1'b0;
     assign HDMI_BOB_DEINT = 1'b0;
