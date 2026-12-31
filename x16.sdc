@@ -9,8 +9,8 @@
 #   outclk_1  general[1]  12.5 MHz  aud_mclk (IKAOPM)
 #   outclk_3  general[3] 100.0 MHz  sdram_clk (SDRAM controller, hps_io)
 #
-# cpu_clk is divided from sdram_clk in rtl/cpu_clkgen.sv: 8 MHz, or 12.5 MHz in
-# Turbo.  It is constrained at the faster speed.
+# cpu_clk is divided from sdram_clk in rtl/cpu_clkgen.sv: 8 MHz, or 12.5 or
+# 16.7 MHz in Turbo.  It is constrained at the fastest speed.
 #
 # The cpu_clk <-> pix_clk crossing (VERA external bus) is handled in HARDWARE by
 # rtl/vera_bus.sv + per-domain reset synchronizers, so the three
@@ -20,7 +20,7 @@
 # ============================================================================
 # cpu_clk <-> sdram_clk goes through toggle synchronizers (ext_ram_sdram and
 # friends), so those two are asynchronous as well.
-create_generated_clock -name cpu_clk -divide_by 8 \
+create_generated_clock -name cpu_clk -divide_by 6 \
     -source [get_pins -compatibility_mode {*|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}] \
     [get_registers {emu:emu|cpu_clkgen:u_cpuclk|cpu_clk}]
 set_clock_groups -asynchronous -group [get_clocks {cpu_clk}]

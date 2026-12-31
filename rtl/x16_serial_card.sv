@@ -1,7 +1,8 @@
 module x16_serial_card
 #(
     parameter integer CLK_HZ          = 8_000_000,
-    parameter integer TURBO_HZ        = 12_500_000,   // clk while `turbo` is set
+    parameter integer TURBO_HZ        = 12_500_000,   // clk while `turbo` is 1
+    parameter integer TURBO2_HZ       = 16_666_667,   // clk while `turbo` is 2
     // X16 serial card UARTs use a 14.7456 MHz crystal with /16 internal
     // prescale, so divisor 1 == 921600 baud and divisor 8 == 115200 baud.
     parameter [15:0] DEFAULT_DIVISOR  = 16'd8
@@ -9,7 +10,7 @@ module x16_serial_card
 (
     input  wire       clk,
     input  wire       reset_n,
-    input  wire       turbo,         // clk runs at TURBO_HZ
+    input  wire [1:0] turbo,         // clk runs at CLK_HZ, TURBO_HZ, TURBO2_HZ
     input  wire       cs,
     input  wire       rwn,
     input  wire       enable,
@@ -85,7 +86,8 @@ module x16_serial_card
     // the fraction has to be carried from bit to bit.
     localparam integer BIT_K = (CLK_HZ * 256 + 460800) / 921600;
     localparam integer BIT_T = (TURBO_HZ / 100 * 256 + 4608) / 9216;  // (32-bit math)
-    wire [31:0] bit_per   = effective_divisor * (turbo ? BIT_T[15:0] : BIT_K[15:0]);
+    localparam integer BIT_T2 = (TURBO2_HZ / 100 * 256 + 4608) / 9216;
+    wire [31:0] bit_per   = effective_divisor * (turbo[1] ? BIT_T2[15:0] : turbo[0] ? BIT_T[15:0] : BIT_K[15:0]);
     wire [15:0] bit_whole = bit_per[23:8] - 16'd1;      // (a count of n takes n+1 clocks)
     wire [7:0]  bit_frac  = bit_per[7:0];
     reg  [7:0]  rx_frac, tx_frac;

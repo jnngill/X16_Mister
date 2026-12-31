@@ -59,13 +59,14 @@ module emu
         .locked            (pll_locked)
     );
 
-    // CPU clock: 8 MHz, or 12.5 MHz with OSD "CPU Speed" = Turbo (status[7]).
+    // CPU clock: 8 MHz, or 12.5 or 16.7 MHz: OSD "CPU Speed" (status[8:7]).
     // Divided down from sdram_clk, so it can change while the machine runs.
     // cpu_tick8 keeps the timers, clock and key repeat at 8 MHz speed.
-    wire cpu_turbo, cpu_tick8;
+    wire [1:0] cpu_turbo;
+    wire       cpu_tick8;
     cpu_clkgen u_cpuclk (
         .clk100    (sdram_clk),
-        .turbo_req (status[7]),
+        .turbo_req (status[8:7]),
         .cpu_clk   (cpu_clk),
         .turbo     (cpu_turbo),
         .tick8     (cpu_tick8)
@@ -151,7 +152,7 @@ module emu
         "F2,BINROM,Load Cart;",   // ioctl_index = 2 -> a cart ROM image into bank 32+ (run it)
         "-;",
         "O[1],CPU,65C816,65C02;", // status[1] -> cpu02_sel (latched in reset)
-        "O[7],CPU Speed,8 MHz,Turbo 12.5 MHz;", // status[7] -> u_cpuclk (any time)
+        "O[8:7],CPU Speed,8 MHz,Turbo 12.5 MHz,Turbo 16.7 MHz;", // status[8:7] -> u_cpuclk (any time)
         "O[2],MiSTer UART,$9FE0,$9FE8;", // fixed host-UART guest address
         "-;",
         "O[6],Network ($9FC0),Off,On;", // status[6]: NetBridge socket-mode window (rtl/netbridge, net/NETDRV)

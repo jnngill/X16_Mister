@@ -26,7 +26,7 @@ module vera_bus (
     // ---- cpu_clk ----
     input  wire       clk,
     input  wire       reset_n,
-    input  wire       turbo,        // 1 = 80 ns cycles, 0 = 120 ns or longer
+    input  wire [1:0] turbo,        // cycles of 0: 120 ns or longer, 1: 80 ns, 2: 60 ns
     input  wire       cs,
     input  wire       rwn,
     input  wire       commit,       // this cycle completes at the next edge
@@ -47,7 +47,7 @@ module vera_bus (
     reg [13:0] q [0:3];             // {read, a, d}: stable while its event crosses
     reg  [3:0] q_tgl;               // one toggle per entry
     reg  [1:0] wp;
-    reg  [2:0] settle;
+    reg  [3:0] settle;
     // shadow of DCSEL and FX_CTRL's addr1 mode.  Not reset: VERA is not either.
     reg  [5:0] dcsel = 6'd0;
     reg        fx    = 1'b0;
@@ -60,18 +60,20 @@ module vera_bus (
     // (the write that selects a mode can itself start the slow chain)
     wire fx_w = push & ~rwn & a == 5'h09 & dcsel == 6'd2;
     wire fx_n = fx_w ? (di[1:0] != 2'd0) : fx;
-    wire idle = (settle == 3'd0);
-    wire wr_ok = ~fx | (settle <= (turbo ? 3'd2 : 3'd1));
+    wire idle = (settle == 4'd0);
+    wire wr_ok = ~fx | (settle <= (turbo != 2'd0 ? 4'd2 : 4'd1));
+    wire [3:0] t_norm = turbo[1] ? 4'd5 : turbo[0] ? 4'd4 : 4'd2;   // 360 ns
+    wire [3:0] t_fx   = turbo[1] ? 4'd9 : turbo[0] ? 4'd7 : 4'd4;   // 560 ns
 
     always @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
-            q_tgl <= 4'd0; wp <= 2'd0; settle <= 3'd0; vol_ok <= 1'b0;
+            q_tgl <= 4'd0; wp <= 2'd0; settle <= 4'd0; vol_ok <= 1'b0;
         end else begin
             if (push) begin
                 q_tgl[wp] <= ~q_tgl[wp];
                 wp        <= wp + 2'd1;
-                settle    <= (fx | fx_n) ? (turbo ? 3'd7 : 3'd4) : (turbo ? 3'd4 : 3'd2);
-            end else if (!idle) settle <= settle - 3'd1;
+                settle    <= (fx | fx_n) ? t_fx : t_norm;
+            end else if (!idle) settle <= settle - 4'd1;
             vol_ok <= rd & vol & idle & ~vol_ok;
         end
     end

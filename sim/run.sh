@@ -96,7 +96,7 @@ case "${1:-both}" in
          ../rtl/lowram_bram.sv sdram_sim.v tb_bank.v
     vsim -c -gCPU816=1 -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
     # as shipped: read cache, no wait states; 8 MHz and Turbo
-    for H in 625 400; do
+    for H in 625 400 300; do
       vsim -c -gCPU816=1 -gCACHE=1 -gHALF=$H -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
     done
     exit 0 ;;
@@ -111,7 +111,7 @@ case "${1:-both}" in
          ../rtl/lowram_bram.sv sdram_sim.v tb_bank.v
     vsim -c -gCPUMJ=1 -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
     # as shipped: read cache, no wait states; 8 MHz and Turbo
-    for H in 625 400; do
+    for H in 625 400 300; do
       vsim -c -gCPUMJ=1 -gCACHE=1 -gHALF=$H -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
     done
     exit 0 ;;
@@ -119,7 +119,7 @@ case "${1:-both}" in
     # YM2151 audio fix smoke test: real IKAOPM at 25MHz//7 phiM with the
     # cpu->pix write handshake + status-read idle (x16.sv glue verbatim).
     vlog -quiet -sv "../IKAOPM-main/src/IKAOPM.v" ../IKAOPM-main/src/IKAOPM_modules/*.v tb_ym.v
-    for H in 625 400 401 397 412 389 450 550; do for L in 0 1; do   # 8 MHz, Turbo, other phases; polling or not
+    for H in 625 400 300 301 298 310 401 397 412 389 450 550; do for L in 0 1; do   # 8 MHz, Turbo, other phases; polling or not
       vsim -c -gHALF=$H -gSLAM=$L -do "run -all; quit -f" tb_ym 2>&1 | grep -E "YM|Error|Fatal"
     done; done
     exit 0 ;;
@@ -135,13 +135,14 @@ case "${1:-both}" in
     vsim -c -do "run -all; quit -f" tb_serial_afe 2>&1 | grep -E "SER|Error|Fatal"
     vsim -c -do "run -all; quit -f" tb_serial_race 2>&1 | grep -E "RACE|RATE|Error|Fatal"
     vsim -c -gTURBO=1 -do "run -all; quit -f" tb_serial_race 2>&1 | grep -E "RACE|RATE|Error|Fatal"
+    vsim -c -gTURBO=2 -do "run -all; quit -f" tb_serial_race 2>&1 | grep -E "RACE|RATE|Error|Fatal"
     exit 0 ;;
   hcache)
     # HiRAM/cart read cache: random traffic against a memory model, plus wait
     # states per read with the cache off and on.
     vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv sdram_sim.v tb_hcache.v tb_wfifo.v
     vsim -c -gCACHE=0 -gOPS=20000 -do "run -all; quit -f" tb_hcache 2>&1 | grep -E "HC|Error|Fatal"
-    for H in 625 400; do     # 8 MHz, Turbo
+    for H in 625 400 300; do     # 8 MHz, Turbo
       vsim -c -gCACHE=1 -gHALF=$H -do "run -all; quit -f" tb_hcache 2>&1 | grep -E "HC|Error|Fatal"
       vsim -c -gCACHE=1 -gHALF=$H -do "run -all; quit -f" tb_wfifo 2>&1 | grep -E "WF|Error|Fatal"
     done
@@ -326,7 +327,7 @@ case "${1:-both}" in
          ../vera/fpga/source/audio/dacif.v ../vera/fpga/source/audio/pcm.v \
          ../vera/fpga/source/audio/psg.v ../vera/fpga/source/spi/spictrl.v
     vlog -quiet -sv ../rtl/cpu_clkgen.sv ../rtl/vera_bus.sv tb_verabus.v
-    for M in ${VBMODES:-0 1 2}; do for P in 0 100 200 300; do for F in 0 1; do
+    for M in ${VBMODES:-0 1 2 3}; do for P in 0 100 200 300; do for F in 0 1; do
       vsim -c -wlf vb$M$P$F.wlf -gMODE=$M -gPHASE=$P -gFX=$F -gSEED=$((M*10+P+1+${VBSEED:-0})) -do "run -all; quit -f" tb_verabus > vb$M$P$F.log 2>&1 &
     done; done; wait; done
     cat vb???*.log | grep -E "VB|Error|Fatal"

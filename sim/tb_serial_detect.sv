@@ -21,7 +21,7 @@ module tb_serial_detect;
     always #5 clk = ~clk;
 
     x16_serial_card u0 (
-        .clk(clk), .reset_n(reset_n), .turbo(1'b0), .cs(cs0), .rwn(rwn),
+        .clk(clk), .reset_n(reset_n), .turbo(2'd0), .cs(cs0), .rwn(rwn),
         .enable(enable), .addr(addr), .di(di), .do_o(do0),
         .uart_rxd(rxd0), .uart_cts(1'b1), .uart_dsr(1'b1),
         .uart_ri(1'b0),
@@ -30,7 +30,7 @@ module tb_serial_detect;
     );
 
     x16_serial_card u1 (
-        .clk(clk), .reset_n(reset_n), .turbo(1'b0), .cs(cs1), .rwn(rwn),
+        .clk(clk), .reset_n(reset_n), .turbo(2'd0), .cs(cs1), .rwn(rwn),
         .enable(enable), .addr(addr), .di(di), .do_o(do1),
         .uart_rxd(rxd1), .uart_cts(1'b1), .uart_dsr(1'b1),
         .uart_ri(1'b0),

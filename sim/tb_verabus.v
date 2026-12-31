@@ -6,17 +6,18 @@
 // Random register traffic (addresses, DATA0/1, CTRL, all the FX registers) in
 // 65C816 shapes: single accesses and pairs on consecutive clocks (16-bit loads
 // and stores), then at least two cycles elsewhere.  Every value read must be
-// the one the slow VERA gives for the same sequence, at 8 MHz, in Turbo, and
+// the one the slow VERA gives for the same sequence, at 8 MHz, at both Turbo speeds, and
 // with the speed changing on the fly.  Also checks the clock generator.
-//   vsim -gPHASE=<ns*10> -gMODE=0|1|2 (8 MHz, Turbo, changing) -gSEED=n -gFX=0|1
+//   vsim -gPHASE=<ns*10> -gMODE=0|1|2|3 (8 MHz, 12.5 MHz, changing, 16.7 MHz) -gSEED=n -gFX=0|1
 // ============================================================================
 module tb_verabus #(parameter integer PHASE = 0, parameter integer MODE = 0,
                     parameter integer SEED = 1, parameter integer OPS = 8000,
                     parameter integer FX = 1);
     reg clk100 = 0; always #5 clk100 = ~clk100;
     reg clk25  = 0; initial begin #(PHASE/10.0) forever #20 clk25 = ~clk25; end
-    reg turbo_req = (MODE == 1);
-    wire clk, turbo, tick8;
+    reg [1:0] turbo_req = (MODE == 1) ? 2'd1 : (MODE == 3) ? 2'd2 : 2'd0;
+    wire clk, tick8; wire [1:0] turbo; integer chg = 0;
+    always @(turbo) chg = chg + 1;
     cpu_clkgen u_ck (.clk100(clk100), .turbo_req(turbo_req), .cpu_clk(clk), .turbo(turbo), .tick8(tick8));
 
     reg        res_n = 0, cs = 0, rwn = 1;
@@ -53,7 +54,7 @@ module tb_verabus #(parameter integer PHASE = 0, parameter integer MODE = 0,
     end
     real t0; integer k0;
 
-    always @(posedge clk) if (MODE == 2 && res_n && ({$random} % 97 == 0)) turbo_req <= ~turbo_req;
+    always @(posedge clk) if (MODE == 2 && res_n && ({$random} % 97 == 0)) turbo_req <= {$random} % 3;
 
     initial begin
         seed = SEED; n = 0;
@@ -114,9 +115,9 @@ module tb_verabus #(parameter integer PHASE = 0, parameter integer MODE = 0,
         // the clock generator: 8,000,000 ticks a second at any speed
         if (MODE != 2 && (ticks - k0) * 125.0 / ($realtime - t0) > 1.001 || (ticks - k0) * 125.0 / ($realtime - t0) < 0.999 && MODE != 2) begin
             errors = errors + 1; $display("[VB  ] FAIL tick rate %f", (ticks - k0) * 125.0 / ($realtime - t0)); end
-        if (t_min < 79.9 || (MODE == 0 && t_min < 119.9)) begin errors = errors + 1; $display("[VB  ] FAIL short cycle %f", t_min); end
-        $display("[VB  ] mode %0d FX %0d phase %0d: %0d reads, DATA0/1 waits per read %0d.%02d, shortest cycle %0.0f ns",
-                 MODE, FX, PHASE, reads, dw/dr, (dw*100/dr)%100, t_min);
+        if (t_min < 59.9 || (MODE == 1 && t_min < 79.9) || (MODE == 0 && t_min < 119.9)) begin errors = errors + 1; $display("[VB  ] FAIL short cycle %f", t_min); end
+        $display("[VB  ] mode %0d FX %0d phase %0d: %0d reads, DATA0/1 waits per read %0d.%02d, shortest cycle %0.0f ns, %0d speed changes",
+                 MODE, FX, PHASE, reads, dw/dr, (dw*100/dr)%100, t_min, chg);
 
         for (i = 0; i < OPS; i = i + 1) begin                          // the reference
             @(posedge clk25); sa = seq[i][12:8]; sd = seq[i][7:0]; drv = ~seq[i][13];

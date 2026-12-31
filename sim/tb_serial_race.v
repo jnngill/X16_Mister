@@ -3,11 +3,11 @@
 // writes the transmit FIFO) in the very clock in which the line adds (takes)
 // a byte.  Every phase is tried; the byte counts must stay right.
 module tb_serial_race #(parameter integer TURBO = 0);
-    localparam integer B = TURBO ? 108 : 69;          // clocks per bit at 115200
-    reg clk = 0; always #(TURBO ? 40.0 : 62.5) clk = ~clk;
+    localparam integer B = TURBO == 2 ? 145 : TURBO ? 108 : 69;          // clocks per bit at 115200
+    reg clk = 0; always #(TURBO == 2 ? 30.0 : TURBO ? 40.0 : 62.5) clk = ~clk;
     reg reset_n = 0, cs = 0, rwn = 1; reg [2:0] addr = 0; reg [7:0] di = 0;
     wire [7:0] do_o; reg rxd = 1; wire txd, rts, dtr;
-    x16_serial_card dut (.clk(clk), .reset_n(reset_n), .turbo(TURBO != 0), .cs(cs), .rwn(rwn), .enable(1'b1),
+    x16_serial_card dut (.clk(clk), .reset_n(reset_n), .turbo(TURBO[1:0]), .cs(cs), .rwn(rwn), .enable(1'b1),
         .addr(addr), .di(di), .do_o(do_o), .uart_rxd(rxd), .uart_cts(1'b0), .uart_dsr(1'b0),
         .uart_ri(1'b0), .uart_txd(txd), .uart_rts(rts), .uart_dtr(dtr));
     task wr(input [2:0] a, input [7:0] d); begin

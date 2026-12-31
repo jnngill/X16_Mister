@@ -34,7 +34,7 @@ module tb_romterm_detect;
     );
 
     x16_serial_card uart0 (
-        .clk(clk), .reset_n(res_n), .turbo(1'b0), .cs(serial0_cs), .rwn(r_w_n),
+        .clk(clk), .reset_n(res_n), .turbo(2'd0), .cs(serial0_cs), .rwn(r_w_n),
         .enable(1'b1), .addr(addr[2:0]), .di(dout), .do_o(serial0_data),
         .uart_rxd(1'b1), .uart_cts(1'b1), .uart_dsr(1'b1),
         .uart_ri(1'b0), .uart_txd(), .uart_rts(),
@@ -42,7 +42,7 @@ module tb_romterm_detect;
     );
 
     x16_serial_card uart1 (
-        .clk(clk), .reset_n(res_n), .turbo(1'b0), .cs(serial1_cs), .rwn(r_w_n),
+        .clk(clk), .reset_n(res_n), .turbo(2'd0), .cs(serial1_cs), .rwn(r_w_n),
         .enable(1'b1), .addr(addr[2:0]), .di(dout), .do_o(serial1_data),
         .uart_rxd(1'b1), .uart_cts(1'b1), .uart_dsr(1'b1),
         .uart_ri(1'b0), .uart_txd(), .uart_rts(),
