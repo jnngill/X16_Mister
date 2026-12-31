@@ -51,6 +51,7 @@ module ps2_to_smc_bridge #(
 ) (
     input  logic        clk,             // cpu_clk
     input  logic        reset_n,         // cpu_reset_n
+    input  logic        tick,            // 8 MHz enable for key repeat (1 when clk is 8 MHz)
 
     input  logic [10:0] ps2_key,         // from hps_io {strobe,pressed,ext,code}
     input  logic [24:0] ps2_mouse,       // from hps_io {strobe,dy,dx,status}
@@ -161,7 +162,7 @@ module ps2_to_smc_bridge #(
             endcase
 
             // typematic countdown runs regardless of FSM state
-            if (tpm_valid && tpm_cnt != 0) tpm_cnt <= tpm_cnt - 32'd1;
+            if (tick && tpm_valid && tpm_cnt != 0) tpm_cnt <= tpm_cnt - 32'd1;
 
             case (state)
                 S_IDLE: begin

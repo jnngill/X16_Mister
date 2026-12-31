@@ -20,8 +20,8 @@
 //   rdy-honoring dead cycles (sta abs shape).  Must pass before AND after
 //   the fix (guards the fix's r65c02 safety).
 // ============================================================================
-module tb_wfifo #(parameter integer CACHE = 0);
-    reg clk  = 0; always #62.5 clk  = ~clk;    // 8 MHz cpu_clk
+module tb_wfifo #(parameter integer CACHE = 0, parameter integer HALF = 625);
+    reg clk  = 0; always #(HALF/10.0) clk = ~clk;  // cpu_clk
     reg fclk = 0; always #5    fclk = ~fclk;   // 100 MHz sdram_clk
     reg res_n = 0;
 
@@ -55,8 +55,8 @@ module tb_wfifo #(parameter integer CACHE = 0);
     task cyc816(input w, input [24:0] a, input [7:0] d);
         begin
             cs <= 1; we <= w; ba <= a; wd <= d;
-            @(negedge clk);
-            while (!ready) @(negedge clk);   // comb ready, settled mid-cycle
+            @(negedge clk) #1;
+            while (!ready) @(negedge clk) #1;   // comb ready, settled mid-cycle
             @(posedge clk);                  // committing edge
         end
     endtask
@@ -65,7 +65,7 @@ module tb_wfifo #(parameter integer CACHE = 0);
     task wr02(input [24:0] a, input [7:0] d);
         begin
             cs <= 1; we <= 1; ba <= a; wd <= d;
-            @(negedge clk);
+            @(negedge clk) #1;
             @(posedge clk);                  // done, rdy or not
         end
     endtask
@@ -74,8 +74,8 @@ module tb_wfifo #(parameter integer CACHE = 0);
     task dead02;
         begin
             cs <= 0; we <= 0;
-            @(negedge clk);
-            while (!ready) @(negedge clk);   // global wf_hi stall parks here
+            @(negedge clk) #1;
+            while (!ready) @(negedge clk) #1;   // global wf_hi stall parks here
             @(posedge clk);
         end
     endtask

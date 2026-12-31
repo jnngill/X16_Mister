@@ -59,7 +59,7 @@ module tb_datetest;
     wire cpu_rdy = 1'b1;   // no SDRAM/VERA in this TB
 
     via65c22 u_via1 (
-        .clk(clk), .reset_n(res_n), .cs(via1_cs), .rwn(r_w_n),
+        .clk(clk), .reset_n(res_n), .tick(1'b1), .cs(via1_cs), .rwn(r_w_n),
         .enable(cpu_rdy), .addr(addr[3:0]), .di(dout), .do_o(via1_data),
         .pa_in(via1_pa_in), .pa_out(via1_pa_out), .pa_oe(via1_pa_oe),
         .pb_in(via1_pb_in), .pb_out(via1_pb_out), .pb_oe(via1_pb_oe),
@@ -76,7 +76,7 @@ module tb_datetest;
 
     reg [64:0] hps_rtc = 65'd0;
     rtc_x16 u_rtc (             // real CLK_HZ: seconds tick at 1 Hz
-        .clk(clk), .reset_n(res_n),
+        .clk(clk), .reset_n(res_n), .tick(1'b1),
         .sda_bus(bus_sda), .scl_bus(bus_scl), .sda_drive_low(rtc_sda_drv_low),
         .hps_rtc(hps_rtc)
     );

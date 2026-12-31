@@ -21,7 +21,7 @@ module tb_smccombo;
 
     ps2_to_smc_bridge u_bridge (
         .clk            (clk),
-        .reset_n        (reset_n),
+        .reset_n        (reset_n), .tick(1'b1),
         .ps2_key        (ps2_key),
         .ps2_mouse      (25'd0),
         .ps2_mouse_wheel(8'd0),

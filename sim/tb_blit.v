@@ -67,14 +67,14 @@ module tb_blit;
     task wr(input [3:0] a, input [7:0] d);
         begin
             cs<=1; rwn<=0; addr<=a; di<=d;
-            @(negedge clk); while (!cpu_rdy) @(negedge clk); @(posedge clk);
+            @(negedge clk) #1; while (!cpu_rdy) @(negedge clk) #1; @(posedge clk);
             cs<=0; rwn<=1;
         end
     endtask
     task rd(input [3:0] a, output [7:0] q);
         begin
             cs<=1; rwn<=1; addr<=a;
-            @(negedge clk); while (!cpu_rdy) @(negedge clk);
+            @(negedge clk) #1; while (!cpu_rdy) @(negedge clk) #1;
             q = cpu_di; @(posedge clk); cs<=0;
         end
     endtask

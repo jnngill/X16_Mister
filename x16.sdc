@@ -7,19 +7,23 @@
 #
 #   outclk_0  general[0]  25.0 MHz  pix_clk  (VERA VGA)
 #   outclk_1  general[1]  12.5 MHz  aud_mclk (IKAOPM)
-#   outclk_2  general[2]   8.0 MHz  cpu_clk  (CPU + VIA + I2C)
+#   outclk_3  general[3] 100.0 MHz  sdram_clk (SDRAM controller, hps_io)
+#
+# cpu_clk is divided from sdram_clk in rtl/cpu_clkgen.sv: 8 MHz, or 12.5 MHz in
+# Turbo.  It is constrained at the faster speed.
 #
 # The cpu_clk <-> pix_clk crossing (VERA external bus) is handled in HARDWARE by
-# the _q1/_q2/_q3 CPU-bus pipeline + per-domain reset synchronizers, so the three
+# rtl/vera_bus.sv + per-domain reset synchronizers, so the three
 # domains are genuinely asynchronous.  Declare them mutually async -- exactly as
 # the working C5G reference (x16_monitor/C5G.sdc) does.  Without this the 8 MHz
 # domain shows ~-18 ns worst slack on phantom cpu<->pix paths.
 # ============================================================================
-# general[3] = outclk_3 = 100 MHz SDRAM controller clock.  It is crossed to the
-# 8 MHz cpu_clk only through the ext_ram_sdram req/ack toggle synchronizers, so
-# declare it asynchronous to the core clocks as well.
+# cpu_clk <-> sdram_clk goes through toggle synchronizers (ext_ram_sdram and
+# friends), so those two are asynchronous as well.
+create_generated_clock -name cpu_clk -divide_by 8 \
+    -source [get_pins -compatibility_mode {*|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}] \
+    [get_registers {emu:emu|cpu_clkgen:u_cpuclk|cpu_clk}]
+set_clock_groups -asynchronous -group [get_clocks {cpu_clk}]
 set_clock_groups -asynchronous \
     -group [get_clocks {*|pll|pll_inst|altera_pll_i|general[0].gpll~PLL_OUTPUT_COUNTER|divclk}] \
-    -group [get_clocks {*|pll|pll_inst|altera_pll_i|general[1].gpll~PLL_OUTPUT_COUNTER|divclk}] \
-    -group [get_clocks {*|pll|pll_inst|altera_pll_i|general[2].gpll~PLL_OUTPUT_COUNTER|divclk}] \
     -group [get_clocks {*|pll|pll_inst|altera_pll_i|general[3].gpll~PLL_OUTPUT_COUNTER|divclk}]

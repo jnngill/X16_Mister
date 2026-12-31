@@ -95,6 +95,10 @@ case "${1:-both}" in
     vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/ext_ram_bram.sv \
          ../rtl/lowram_bram.sv sdram_sim.v tb_bank.v
     vsim -c -gCPU816=1 -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
+    # as shipped: read cache, no wait states; 8 MHz and Turbo
+    for H in 625 400; do
+      vsim -c -gCPU816=1 -gCACHE=1 -gHALF=$H -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
+    done
     exit 0 ;;
   bankmj)
     # Same bank/cart test on the mj65c02 (OSD-selectable 65C02): SDRAM
@@ -106,12 +110,18 @@ case "${1:-both}" in
     vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/ext_ram_bram.sv \
          ../rtl/lowram_bram.sv sdram_sim.v tb_bank.v
     vsim -c -gCPUMJ=1 -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
+    # as shipped: read cache, no wait states; 8 MHz and Turbo
+    for H in 625 400; do
+      vsim -c -gCPUMJ=1 -gCACHE=1 -gHALF=$H -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
+    done
     exit 0 ;;
   ym)
     # YM2151 audio fix smoke test: real IKAOPM at 25MHz//7 phiM with the
     # cpu->pix write handshake + status-read idle (x16.sv glue verbatim).
     vlog -quiet -sv "../IKAOPM-main/src/IKAOPM.v" ../IKAOPM-main/src/IKAOPM_modules/*.v tb_ym.v
-    vsim -c -do "run -all; quit -f" tb_ym 2>&1 | grep -E "YM|Error|Fatal"
+    for H in 625 400 401 397 412 389 450 550; do for L in 0 1; do   # 8 MHz, Turbo, other phases; polling or not
+      vsim -c -gHALF=$H -gSLAM=$L -do "run -all; quit -f" tb_ym 2>&1 | grep -E "YM|Error|Fatal"
+    done; done
     exit 0 ;;
   wfifo)
     # ext_ram_sdram write-FIFO unit test: '816-held writes (repeat-push hunt)
@@ -124,14 +134,17 @@ case "${1:-both}" in
     vlog -quiet -sv ../rtl/x16_serial_card.sv tb_serial_afe.v tb_serial_race.v
     vsim -c -do "run -all; quit -f" tb_serial_afe 2>&1 | grep -E "SER|Error|Fatal"
     vsim -c -do "run -all; quit -f" tb_serial_race 2>&1 | grep -E "RACE|RATE|Error|Fatal"
+    vsim -c -gTURBO=1 -do "run -all; quit -f" tb_serial_race 2>&1 | grep -E "RACE|RATE|Error|Fatal"
     exit 0 ;;
   hcache)
     # HiRAM/cart read cache: random traffic against a memory model, plus wait
     # states per read with the cache off and on.
     vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv sdram_sim.v tb_hcache.v tb_wfifo.v
     vsim -c -gCACHE=0 -gOPS=20000 -do "run -all; quit -f" tb_hcache 2>&1 | grep -E "HC|Error|Fatal"
-    vsim -c -gCACHE=1 -do "run -all; quit -f" tb_hcache 2>&1 | grep -E "HC|Error|Fatal"
-    vsim -c -gCACHE=1 -do "run -all; quit -f" tb_wfifo 2>&1 | grep -E "WF|Error|Fatal"
+    for H in 625 400; do     # 8 MHz, Turbo
+      vsim -c -gCACHE=1 -gHALF=$H -do "run -all; quit -f" tb_hcache 2>&1 | grep -E "HC|Error|Fatal"
+      vsim -c -gCACHE=1 -gHALF=$H -do "run -all; quit -f" tb_wfifo 2>&1 | grep -E "WF|Error|Fatal"
+    done
     exit 0 ;;
   fb)
     # Framebuffer 16-bit-tap read/stream path (SDRAM-backed bitmap layer):
@@ -290,6 +303,33 @@ case "${1:-both}" in
     # mj65c02 + wai_shim (sync active-HIGH -> no inversion in the TB/x16.sv)
     compile_mj
     vsim -c -gCPUMJ=1 -do "run -all; quit -f" tb_wai 2>&1 | grep -E "WAI|Error|Fatal"
+    exit 0 ;;
+  verabus)
+    # rtl/vera_bus.sv + cpu_clkgen.sv: random VERA traffic at 8 MHz, Turbo and
+    # with the speed changing, against a VERA on the old slow bus.
+    vlog -quiet ../vera/fpga/source/top.v ../vera/fpga/source/addr_data.v \
+         ../vera/fpga/source/mult_accum.v ../vera/fpga/source/main_ram.v \
+         ../vera/fpga/source/dpram.v ../vera/fpga/source/reset_sync.v \
+         ../vera/fpga/source/vram_if.v ../vera/fpga/source/sim/palette_ram.v \
+         ../vera/fpga/source/sim/sprite_ram.v \
+         ../vera/fpga/source/graphics/composer.v \
+         ../vera/fpga/source/graphics/layer_line_buffer.v \
+         ../vera/fpga/source/graphics/layer_renderer.v \
+         ../vera/fpga/source/graphics/sprite_line_buffer.v \
+         ../vera/fpga/source/graphics/sprite_renderer.v \
+         ../vera/fpga/source/video/video_vga.v \
+         ../vera/fpga/source/video/video_composite.v \
+         ../vera/fpga/source/video/video_modulator.v \
+         ../vera/fpga/source/video/video_modulator_coslut.v \
+         ../vera/fpga/source/video/video_modulator_sinlut.v \
+         ../vera/fpga/source/audio/audio.v ../vera/fpga/source/audio/audio_fifo.v \
+         ../vera/fpga/source/audio/dacif.v ../vera/fpga/source/audio/pcm.v \
+         ../vera/fpga/source/audio/psg.v ../vera/fpga/source/spi/spictrl.v
+    vlog -quiet -sv ../rtl/cpu_clkgen.sv ../rtl/vera_bus.sv tb_verabus.v
+    for M in ${VBMODES:-0 1 2}; do for P in 0 100 200 300; do for F in 0 1; do
+      vsim -c -wlf vb$M$P$F.wlf -gMODE=$M -gPHASE=$P -gFX=$F -gSEED=$((M*10+P+1+${VBSEED:-0})) -do "run -all; quit -f" tb_verabus > vb$M$P$F.log 2>&1 &
+    done; done; wait; done
+    cat vb???*.log | grep -E "VB|Error|Fatal"
     exit 0 ;;
   verafx)
     # VERA FX (2026-07-07): cache fill/write/masks, transparency, 4-bit mode,

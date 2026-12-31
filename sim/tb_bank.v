@@ -12,10 +12,11 @@
 module tb_bank #(
     parameter integer CPU816 = 0,   // 0 = r65c02, 1 = P65C816
     parameter integer CPUMJ  = 0    // 1 = MJoergen 65c02 (overrides CPU816)
-    ,parameter integer CACHE = 0    // 1 = hiram_cache.sv (not with the r65c02)
+    ,parameter integer CACHE = 0    // 1 = hiram_cache.sv (not with the r65c02); banks 0/1 without a wait state
+    ,parameter integer HALF = 625   // half a cpu_clk cycle, ns*10: 625 = 8 MHz, 400 = Turbo
 );
     // 8 MHz CPU clock, 100 MHz SDRAM clock (same 12.5 ratio as hardware)
-    reg cpu_clk = 0;   always #62.5 cpu_clk   = ~cpu_clk;
+    reg cpu_clk = 0;   always #(HALF/10.0) cpu_clk = ~cpu_clk;
     reg sdram_clk = 0; always #5    sdram_clk = ~sdram_clk;
     reg res_n     = 0;   // CPU reset (cpu_reset_n)
     reg mem_res_n = 0;   // memory-side reset (mem_reset_n: released BEFORE the
@@ -111,7 +112,7 @@ module tb_bank #(
         .SDRAM_DQML(SDRAM_DQML), .SDRAM_DQMH(SDRAM_DQMH)
     );
 
-    ext_ram_bram u_bram (
+    ext_ram_bram #(.ZERO_WAIT(CACHE)) u_bram (
         .clk(cpu_clk), .cs(hi_ram_cs & bram_sel), .we(hiram_we),
         .bank(ram_bank_r), .addr(addr[12:0]), .wr_data(dout),
         .rd_data(bram_rd), .ready(bram_rdy)

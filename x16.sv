@@ -29,10 +29,11 @@ module emu
     // ========================================================================
     // Clock generation
     // ========================================================================
+    wire [127:0] status;   // OSD options (hps_io, sdram_clk domain)
     wire pll_locked;
     wire pix_clk;       // VERA pixel clock          -- 25.0 MHz
     wire aud_mclk;      // IKAOPM master clock        -- 12.5 MHz
-    wire cpu_clk;       // CPU + VIA + ext_ram clock  -- 8.0 MHz
+    wire cpu_clk;       // CPU + VIA + ext_ram clock  -- 8.0 MHz, 12.5 MHz in Turbo
     wire sdram_clk;     // SDRAM controller clock     -- 100.0 MHz
 
     // PLL reset: FREE-RUN the core PLL (rst=0) instead of tying it to the
@@ -53,9 +54,21 @@ module emu
         .rst               (1'b0),
         .outclk_0          (pix_clk),     // 25.0 MHz  (VERA VGA)
         .outclk_1          (aud_mclk),    // 12.5 MHz  (IKAOPM)
-        .outclk_2          (cpu_clk),     // 8.0 MHz   (Peripherals, VIA, I2C, SPI)
+        .outclk_2          (),            // 8.0 MHz   (unused: see u_cpuclk)
         .outclk_3          (sdram_clk),   // 100.0 MHz (SDRAM controller)
         .locked            (pll_locked)
+    );
+
+    // CPU clock: 8 MHz, or 12.5 MHz with OSD "CPU Speed" = Turbo (status[7]).
+    // Divided down from sdram_clk, so it can change while the machine runs.
+    // cpu_tick8 keeps the timers, clock and key repeat at 8 MHz speed.
+    wire cpu_turbo, cpu_tick8;
+    cpu_clkgen u_cpuclk (
+        .clk100    (sdram_clk),
+        .turbo_req (status[7]),
+        .cpu_clk   (cpu_clk),
+        .turbo     (cpu_turbo),
+        .tick8     (cpu_tick8)
     );
 
     // Phase g: hold the whole core in reset while the HPS streams a ROM in
@@ -138,6 +151,7 @@ module emu
         "F2,BINROM,Load Cart;",   // ioctl_index = 2 -> a cart ROM image into bank 32+ (run it)
         "-;",
         "O[1],CPU,65C816,65C02;", // status[1] -> cpu02_sel (latched in reset)
+        "O[7],CPU Speed,8 MHz,Turbo 12.5 MHz;", // status[7] -> u_cpuclk (any time)
         "O[2],MiSTer UART,$9FE0,$9FE8;", // fixed host-UART guest address
         "-;",
         "O[6],Network ($9FC0),Off,On;", // status[6]: NetBridge socket-mode window (rtl/netbridge, net/NETDRV)
@@ -149,7 +163,6 @@ module emu
         "V,v1.4"
     };
 
-    wire [127:0] status;
     wire [1:0]   buttons;
     wire         forced_scandoubler;
     wire         direct_video;
@@ -869,7 +882,7 @@ module emu
     );
 
     // BRAM HiRAM instance -- serves banks 0,1 (keymap is bank 1) in the hybrid.
-    ext_ram_bram u_hiram_bram (
+    ext_ram_bram #(.ZERO_WAIT(HIRAM_CACHE)) u_hiram_bram (
         .clk     (cpu_clk),
         .cs      (hi_ram_cs & bram_sel),   // BRAM serves banks 0,1 only
         .we      (hiram_we),
@@ -883,62 +896,40 @@ module emu
     // ========================================================================
     // VERA  --  CPU bus pipeline + register-bank glue
     // ========================================================================
-    // Mirrors the 4-cycle write / 2-cycle read-stall pipeline in C5G_x16.sv
-    // (lines 385-446).  The pipeline absorbs the cpu_clk vs pix_clk skew so
-    // VERA sees stable address/data/strobe for the full transaction.
+    // rtl/vera_bus.sv queues every committed access into pix_clk, and lets
+    // reads through without a wait state when VERA has nothing outstanding.
+    // (It replaced a strobe-stretching pipeline copied from C5G_x16.sv: two
+    // wait states on every read, and of two writes on consecutive clocks --
+    // any 16-bit store -- only one arrived.)
+`ifdef CPU_R65C02
+    wire        bus_wr_commit = ~cpu_rwn;              // blows through rdy on writes
+`else
+    wire        bus_wr_commit = ~cpu_rwn & cpu_rdy;
+`endif
+    wire        vera_ready;
+    wire  [7:0] vera_do, vera_rddata;
+    wire        vera_ev_rd, vera_ev_wr;
+    wire  [4:0] vera_ev_a;
+    wire  [7:0] vera_ev_d;
+    vera_bus u_vera_bus (
+        .clk     (cpu_clk),
+        .reset_n (cpu_reset_n),
+        .turbo   (cpu_turbo),
+        .cs      (vera_cs),
+        .rwn     (cpu_rwn),
+        .commit  (cpu_rwn ? cpu_rdy : bus_wr_commit),
+        .a       (cpu_a[4:0]),
+        .di      (cpu_do),
+        .do_o    (vera_do),
+        .ready   (vera_ready),
+        .pix_clk (pix_clk),
+        .ev_rd   (vera_ev_rd),
+        .ev_wr   (vera_ev_wr),
+        .ev_a    (vera_ev_a),
+        .ev_d    (vera_ev_d),
+        .rddata  (vera_rddata)
+    );
 
-    // NOTE: vera_access must NOT be gated by cpu_rdy (gating kills vera_access
-    // during the read stall), and the write/read strobes must use the LATCHED
-    // q-flags, not the live cpu_rwn -- a 6502 write is 1 cycle, so cpu_rwn is
-    // already back high during the delayed q1/q2 window.  Restored verbatim
-    // from C5G_x16.sv lines 381-446 (the earlier MiSTer simplification here was
-    // the bug that left VERA never seeing a write strobe -> no video).
-    wire        vera_access      = vera_cs;
-    wire        vera_write       = vera_access & ~cpu_rwn;
-    wire        vera_read        = vera_access &  cpu_rwn;
-
-    // (only the q1/q2 stages of access/read are consumed -- the q3 stage is
-    //  needed just for the WRITE strobe stretch and the data-hold cpu_do_q3)
-    reg         vera_access_q1, vera_access_q2;
-    reg         vera_write_q1,  vera_write_q2,  vera_write_q3;
-    reg         vera_read_q1,   vera_read_q2;
-    reg  [7:0]  cpu_do_q1,      cpu_do_q2,      cpu_do_q3;
-    reg  [4:0]  cpu_a5_q1;
-
-    always @(posedge cpu_clk or negedge cpu_reset_n) begin
-        if (!cpu_reset_n) begin
-            vera_access_q1 <= 1'b0; vera_access_q2 <= 1'b0;
-            vera_write_q1  <= 1'b0; vera_write_q2  <= 1'b0; vera_write_q3  <= 1'b0;
-            vera_read_q1   <= 1'b0; vera_read_q2   <= 1'b0;
-            cpu_do_q1      <= 8'h00; cpu_do_q2     <= 8'h00; cpu_do_q3     <= 8'h00;
-            cpu_a5_q1      <= 5'h00;
-        end else begin
-            vera_access_q1 <= vera_access;
-            vera_access_q2 <= vera_access_q1;
-            vera_write_q1  <= vera_write;
-            vera_write_q2  <= vera_write_q1;
-            vera_write_q3  <= vera_write_q2;
-            vera_read_q1   <= vera_read;
-            vera_read_q2   <= vera_read_q1;
-            if (vera_access) cpu_a5_q1 <= cpu_a[4:0];
-            if (vera_write)  cpu_do_q1 <= cpu_do;
-            cpu_do_q2      <= cpu_do_q1;
-            cpu_do_q3      <= cpu_do_q2;
-        end
-    end
-
-    wire vera_access_bw = vera_access_q1 | vera_access_q2;
-    wire vera_write_bw  = vera_write_q1  | vera_write_q2;
-    wire vera_read_bw   = vera_read_q1   | vera_read_q2;
-
-    // Read stall -- pause CPU until VERA returns data
-    reg [1:0] vera_read_stall = 2'h0;
-    always @(posedge cpu_clk or negedge cpu_reset_n) begin
-        if (!cpu_reset_n)         vera_read_stall <= 2'h0;
-        else if (vera_read) begin
-            if (vera_read_stall != 2'd3) vera_read_stall <= vera_read_stall + 2'd1;
-        end else                  vera_read_stall <= 2'h0;
-    end
     // spi_stall (from the cpu_clk SD-SPI master below) holds the CPU during a $9F3E
     // access while an SPI transfer is in flight, so R49 never drops or grabs a stale
     // byte.  It is the ONLY extra term on cpu_rdy for the SD path now.
@@ -946,20 +937,10 @@ module emu
     // each backing store's ready idles at 1 when unselected, so a plain AND
     // combines HiRAM-BRAM, HiRAM-SDRAM and cart-SDRAM stalls
     wire net_ready;   // NetBridge window: a DATA read waiting for its DDR word
+    wire ym_ready;    // YM2151: a write waits for the one before it
     wire mem_ready = bram_rdy & sdram_rdy & net_ready;
-    wire cpu_rdy_base = (~vera_read | (vera_read_stall >= 2'd2)) & mem_ready;
+    wire cpu_rdy_base = vera_ready & ym_ready & mem_ready;
     assign cpu_rdy = cpu_rdy_base & ~spi_stall;   // spi_stall: hold CPU during a $9F3E xfer
-
-    wire [4:0] vera_a_out = vera_access ? cpu_a[4:0] : cpu_a5_q1;
-    wire [7:0] vera_d_out = vera_write    ? cpu_do    :
-                            vera_write_q1 ? cpu_do_q1 :
-                            vera_write_q2 ? cpu_do_q2 :
-                                            cpu_do_q3;
-
-    // Bidirectional data bus tee
-    wire [7:0] vera_extbus_d;
-    wire       vera_d_drive  = vera_write | vera_write_q1 | vera_write_q2 | vera_write_q3;
-    assign vera_extbus_d = vera_d_drive ? vera_d_out : 8'hZZ;
 
     // ----- VERA outputs -----
     wire [3:0] vera_r, vera_g, vera_b;
@@ -967,14 +948,19 @@ module emu
     wire       vera_opaque;          // 1 = VERA drew a sprite/layer pixel here
     wire       vera_audio_lrck, vera_audio_bck, vera_audio_data;
 
-    top u_vera (
+    top #(.EVBUS(1)) u_vera (
         .clk25           (pix_clk),
 
-        .extbus_cs_n     (~vera_access_bw),
-        .extbus_rd_n     (~vera_read_bw),
-        .extbus_wr_n     (~vera_write_bw),
-        .extbus_a        (vera_a_out),
-        .extbus_d        (vera_extbus_d),
+        .extbus_cs_n     (1'b1),
+        .extbus_rd_n     (1'b1),
+        .extbus_wr_n     (1'b1),
+        .extbus_a        (cpu_a[4:0]),         // read mux only
+        .extbus_d        (),
+        .ev_rd           (vera_ev_rd),
+        .ev_wr           (vera_ev_wr),
+        .ev_a            (vera_ev_a),
+        .ev_d            (vera_ev_d),
+        .ev_rddata       (vera_rddata),
         .extbus_irq_n    (vera_irq_n),
 
         .vga_r           (vera_r),
@@ -1097,14 +1083,16 @@ module emu
     always @(posedge pix_clk) ym_div <= (ym_div == 3'd6) ? 3'd0 : ym_div + 3'd1;
     wire ym_pcen_n = (ym_div != 3'd0);
 
-    // ---- cpu-domain write capture (one capture per bus-write edge) ----
+    // ---- cpu-domain write capture (once per committed write) ----
+    // A write waits (ym_ready) until the one before it has been delivered.
+    // The FSM below has no queue: a write that came sooner was lost and left
+    // the busy bit stuck.  An address write takes ~2 us to deliver, so at
+    // 12.5 MHz `sta $9F40 / sta $9F41` would hit that.
     reg        ym_req_t = 1'b0;
-    reg        ym_wr_d  = 1'b0;
     reg        ym_wa0   = 1'b0;
     reg  [7:0] ym_wdat  = 8'h00;
     always @(posedge cpu_clk) begin
-        ym_wr_d <= ym_wr;
-        if (ym_wr & ~ym_wr_d) begin
+        if (ym_cs & bus_wr_commit) begin
             ym_wa0   <= cpu_a[0];
             ym_wdat  <= cpu_do;
             ym_req_t <= ~ym_req_t;
@@ -1148,6 +1136,11 @@ module emu
                 if (ym_a0_r) begin           // data write: track OPM busy
                     ym_post <= 2'd2;
                     ym_tmo  <= 9'd200;       // ~8 us guard for the rise
+                end else if (ym_bus_wr) begin
+                    // address write: the OPM takes up to 3 phi1 cycles (42
+                    // clocks) to pass it on, and data written before that
+                    // can go to the wrong register.  Stay pending until then.
+                    ym_hold <= 5'd30;
                 end else begin               // address write: done
                     ym_ack_t <= ~ym_ack_t;
                     ym_post  <= 2'd0;
@@ -1184,6 +1177,7 @@ module emu
         ym_status_c <= ym_status_s;
     end
     wire ym_pending = ym_req_t ^ ym_ack_s[1];
+    assign ym_ready = ~(ym_wr & ym_pending);
     wire [7:0] ym_rd_data = {ym_status_c[7] | ym_pending, ym_status_c[6:0]};
 
     IKAOPM #(
@@ -1245,6 +1239,7 @@ module emu
     rtc_x16 u_rtc (
         .clk           (cpu_clk),
         .reset_n       (cpu_reset_n),
+        .tick          (cpu_tick8),
         .sda_bus       (bus_sda),
         .scl_bus       (bus_scl),
         .sda_drive_low (rtc_sda_drv_low),
@@ -1363,6 +1358,7 @@ module emu
     via65c22 u_via1 (
         .clk     (cpu_clk),
         .reset_n (cpu_reset_n),
+        .tick    (cpu_tick8),
         .cs      (via1_cs),
         .rwn     (cpu_rwn),
         .enable  (cpu_rdy),
@@ -1404,6 +1400,7 @@ module emu
     via65c22 u_via2 (
         .clk     (cpu_clk),
         .reset_n (cpu_reset_n),
+        .tick    (cpu_tick8),
         .cs      (via2_cs),
         .rwn     (cpu_rwn),
         .enable  (cpu_rdy),
@@ -1474,6 +1471,7 @@ module emu
     ) u_serial0 (
         .clk      (cpu_clk),
         .reset_n  (serial_reset_n),
+        .turbo    (cpu_turbo),
         .cs       (serial0_cs),
         .rwn      (cpu_rwn),
         .enable   (cpu_rdy),
@@ -1495,6 +1493,7 @@ module emu
     ) u_serial1 (
         .clk      (cpu_clk),
         .reset_n  (serial_reset_n),
+        .turbo    (cpu_turbo),
         .cs       (serial1_cs),
         .rwn      (cpu_rwn),
         .enable   (cpu_rdy),
@@ -1639,6 +1638,7 @@ module emu
     ps2_to_smc_bridge u_ps2_bridge (
         .clk             (cpu_clk),
         .reset_n         (cpu_reset_n),
+        .tick            (cpu_tick8),
         .ps2_key         (ps2_key_s2),
         .ps2_mouse       (ps2_mouse_s2),
         .ps2_mouse_wheel (ps2_mwheel_s2),
@@ -1693,7 +1693,7 @@ module emu
                     hi_ram_cs ? ext_ram_data :
                     acc_9f3e  ? m_data       :   // SD SPI data  -> cpu_clk master
                     acc_9f3f  ? m_status     :   // SD SPI status/busy -> cpu_clk master
-                    vera_cs   ? vera_extbus_d :
+                    vera_cs   ? vera_do      :
                     ym_cs     ? ym_rd_data   :
                     via1_cs   ? via1_data    :
                     via2_cs   ? via2_data    :

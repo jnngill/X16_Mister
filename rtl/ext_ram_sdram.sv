@@ -237,17 +237,19 @@ module ext_ram_sdram #(
     logic [1:0]  ack_s;
     logic        ack_d, waiting, served_valid, wr_since_issue;
     wire         ack_edge  = (ack_s[1] != ack_d);
-    logic        hit_q;          // cache delivery cycle: rd_data is from the cache
+    logic        hit_n;          // cache hit for THIS cycle, sampled mid-cycle
+    logic  [7:0] hit_n_data;
+    logic  [7:0] rd_q;           // byte delivered by a miss
     logic        fill_active;
-    wire         need_read = cs & ~we & ~served_valid & ~hit_q;
+    wire         need_read = cs & ~we & ~served_valid;
     wire         can_issue = ~waiting & ~fill_active;
     wire         wpop      = can_issue & wf_nonempty;
 
     // ======================================================================
     // Read cache.  Without it every banked read waits for a full SDRAM round
-    // trip; a hit costs one wait state, like the BRAM banks 0/1.
-    // hit_q is a registered one-cycle delivery flag, same shape as
-    // served_valid, so the rdy cone still sees registers only.
+    // trip; a hit costs no wait state: the lookup is sampled on
+    // the falling edge, like lowram_bram's read, so the byte is there in the
+    // same cycle and the rdy cone still sees registers only.
     // ======================================================================
     wire         c_usable, c_hit, c_busy;
     wire   [7:0] c_data, c_valid, c_pair;
@@ -294,19 +296,14 @@ module ext_ram_sdram #(
             waiting <= 1'b0; served_valid <= 1'b0; wr_since_issue <= 1'b0;
             lat_we <= 1'b0; lat_addr <= 25'h0; lat_wdata <= 8'h00;
             wf_rd <= 2'd0; wf_wr <= 2'd0; wf_cnt <= 3'd0;
-            rd_data <= 8'h00;
-            hit_q <= 1'b0; fill_active <= 1'b0; fl_kill <= 1'b0;
+            rd_q <= 8'h00;
+            fill_active <= 1'b0; fl_kill <= 1'b0;
             fl_n <= 4'd0; fl_valid <= 8'h00; fl_pair <= 8'h00;
             fl_done_s1 <= 8'h00; fl_done_s2 <= 8'h00;
             lat_fill <= 1'b0; lat_line <= 1'b0; lat_ph <= 1'b0;
         end else begin
             fl_done_s1 <= fl_done;
             fl_done_s2 <= fl_done_s1;
-
-            // cache hit: deliver next cycle (hits keep flowing while writes
-            // drain or a line is still filling)
-            hit_q <= need_read & c_hit & ~c_busy;
-            if (need_read & c_hit & ~c_busy) rd_data <= c_data;
 
             // line fill: move arrived bytes into the cache, one per clock
             if (ins_en) begin
@@ -387,13 +384,22 @@ module ext_ram_sdram #(
             if (waiting && ack_edge) begin
                 waiting <= 1'b0;
                 if (!lat_we && !wr_since_issue
+                    && !hit_n                       // (the CPU took it from the cache)
                     && cs && !we && (byte_addr == lat_addr)) begin
                     served_valid <= 1'b1;
-                    rd_data      <= rd_data_f;
+                    rd_q         <= rd_data_f;
                 end
             end
         end
     end
+
+    // cache hits, sampled mid-cycle.  Hits keep flowing while writes drain or a
+    // line is still filling: the RAMs change on rising edges only.
+    always_ff @(negedge clk or negedge reset_n)
+        if (!reset_n) hit_n <= 1'b0;
+        else          hit_n <= cs & ~we & c_hit;
+    always_ff @(negedge clk) hit_n_data <= c_data;
+    assign rd_data = hit_n ? hit_n_data : rd_q;
 
     // ---- stall generation ----
     //
@@ -414,7 +420,7 @@ module ext_ram_sdram #(
     // writes (the P65C816's RDY_IN is a global clock enable) would deadlock
     // without this: the held write re-pushes wpush each cycle, keeps
     // served_valid cleared, and ready would stay 0 forever.
-    assign ready = (~cs | we | (served_valid & ~waiting) | hit_q) & ~wf_hi;
+    assign ready = (~cs | we | (served_valid & ~waiting) | hit_n) & ~wf_hi;
 
     // ======================================================================
     // SDRAM domain (sdram_clk, 100 MHz) -- init / refresh / loader / access.

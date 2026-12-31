@@ -38,6 +38,7 @@ module rtc_x16 #(
 ) (
     input  logic        clk,            // cpu_clk (8 MHz)
     input  logic        reset_n,
+    input  logic        tick,           // CLK_HZ enable (1 when clk is 8 MHz)
     input  logic        sda_bus,        // bus state (post-OR of all drivers)
     input  logic        scl_bus,
     output logic        sda_drive_low,  // 1 = we pull SDA low
@@ -96,7 +97,7 @@ module rtc_x16 #(
     end
 
     logic [22:0] div1hz = 23'd0;
-    wire         sec_tick = (div1hz == CLK_HZ - 1);
+    wire         sec_tick = tick & (div1hz == CLK_HZ - 1);
 
     // I2C write strobes into the time registers (from the engine below)
     logic       twr;            // 1-cycle: write t_wdata to time reg twaddr
@@ -110,7 +111,7 @@ module rtc_x16 #(
             r_date <= 8'h01; r_month <= 8'h01; r_year <= 8'h00;
             st <= 1'b1; cpu_set <= 1'b0; div1hz <= 23'd0;
         end else begin
-            div1hz <= sec_tick ? 23'd0 : div1hz + 23'd1;
+            if (tick) div1hz <= sec_tick ? 23'd0 : div1hz + 23'd1;
 
             if (twr) begin
                 cpu_set <= 1'b1;

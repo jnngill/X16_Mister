@@ -11,8 +11,8 @@
 // Run with -gCACHE=0 for the speed of the uncached path.
 // ============================================================================
 module tb_hcache #(parameter integer CACHE = 1, parameter integer OPS = 200000,
-                   parameter integer SEED = 1);
-    reg clk  = 0; always #62.5 clk  = ~clk;
+                   parameter integer SEED = 1, parameter integer HALF = 625);
+    reg clk  = 0; always #(HALF/10.0) clk = ~clk;       // 62.5 ns = 8 MHz, 40 = Turbo
     reg fclk = 0; initial #3.3 forever #5 fclk = ~fclk;
     reg res_n = 0, flush = 1, fill_one = 0;
     reg cs = 0, we = 0; reg [24:0] ba = 0; reg [7:0] wd = 0;
@@ -42,9 +42,9 @@ module tb_hcache #(parameter integer CACHE = 1, parameter integer OPS = 200000,
     task rdc(input [24:0] ad);
         begin
             cs <= 1; we <= 0; ba <= ad; w = 0;
-            @(negedge clk);
+            @(negedge clk) #1;
             while (!ready) begin
-                w = w + 1; @(negedge clk);
+                w = w + 1; @(negedge clk) #1;
                 if (w > 2000) begin $display("[HC  ] FAIL: read stuck @%07x", ad); $finish; end
             end
             got = rd; @(posedge clk);
@@ -58,9 +58,9 @@ module tb_hcache #(parameter integer CACHE = 1, parameter integer OPS = 200000,
     task wrc(input [24:0] ad, input [7:0] d);
         begin
             cs <= 1; we <= 1; ba <= ad; wd <= d; w = 0;
-            @(negedge clk);
+            @(negedge clk) #1;
             while (!ready) begin
-                w = w + 1; @(negedge clk);
+                w = w + 1; @(negedge clk) #1;
                 if (w > 2000) begin $display("[HC  ] FAIL: write stuck @%07x", ad); $finish; end
             end
             @(posedge clk); ref_m[ad] = d;
@@ -71,7 +71,7 @@ module tb_hcache #(parameter integer CACHE = 1, parameter integer OPS = 200000,
         integer q;
         for (q = 0; q < n; q = q + 1) begin
             cs <= 0; we <= 0; ba <= $random;
-            @(negedge clk); while (!ready) @(negedge clk);
+            @(negedge clk) #1; while (!ready) @(negedge clk) #1;
             @(posedge clk);
         end
     endtask

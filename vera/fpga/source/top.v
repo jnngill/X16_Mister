@@ -1,6 +1,6 @@
 //`default_nettype none
 
-module top(
+module top #(parameter EVBUS = 0) (
     input  wire       clk25,
 
     // External bus interface
@@ -9,6 +9,15 @@ module top(
     input  wire       extbus_wr_n,   /* Write strobe */
     input  wire [4:0] extbus_a,      /* Address */
     inout  wire [7:0] extbus_d,      /* Data (bi-directional) */
+
+    // Event port (EVBUS=1, rtl/vera_bus.sv): do_read/do_write pulses already
+    // in clk25.  extbus_a then only selects the register shown on ev_rddata;
+    // the extbus strobes are ignored.
+    input  wire       ev_rd,
+    input  wire       ev_wr,
+    input  wire [4:0] ev_a,
+    input  wire [7:0] ev_d,
+    output wire [7:0] ev_rddata,
     output wire       extbus_irq_n,  /* IRQ */
 
     // VGA interface
@@ -291,6 +300,7 @@ module top(
     wire bus_read  = !extbus_cs_n &&  extbus_wr_n && !extbus_rd_n;
     wire bus_write = !extbus_cs_n && !extbus_wr_n;
     assign extbus_d = bus_read ? rddata : 8'bZ;
+    assign ev_rddata = rddata;
 
     // Transfer-pending: set the instant the CPU accesses $9F3E in a way that starts a
     // transfer (any write; or a read while auto-tx is on), cleared once spi_busy is
@@ -300,8 +310,9 @@ module top(
     always @(posedge clk or posedge reset) begin
         if (reset)
             tx_pending <= 1'b0;
-        else if ((bus_write && extbus_a == 5'h1E) ||
-                 (bus_read  && extbus_a == 5'h1E && spi_autotx_r))
+        else if (EVBUS ? ((ev_wr || (ev_rd && spi_autotx_r)) && ev_a == 5'h1E)
+                       : ((bus_write && extbus_a == 5'h1E) ||
+                          (bus_read  && extbus_a == 5'h1E && spi_autotx_r)))
             tx_pending <= 1'b1;
         else if (spi_busy)
             tx_pending <= 1'b0;
@@ -344,8 +355,8 @@ module top(
         end
     end
 
-    wire do_read  = bus_read_r[2:1] == 2'b10;
-    wire do_write = bus_write_r[2:1] == 2'b10;
+    wire do_read  = EVBUS ? ev_rd : bus_read_r[2:1] == 2'b10;
+    wire do_write = EVBUS ? ev_wr : bus_write_r[2:1] == 2'b10;
 
     // Debug taps to C5G_min (see port comment).
     assign dbg_wrdata_r = wrdata_r;
@@ -355,8 +366,8 @@ module top(
     assign dbg_do_write = do_write;
     assign spi_busy_out = spi_busy;
     assign spi_autotx_out = spi_autotx_r;
-    wire [4:0] access_addr = do_write ? wraddr_r : rdaddr_r;
-    wire [7:0] write_data  = wrdata_r;
+    wire [4:0] access_addr = EVBUS ? ev_a : do_write ? wraddr_r : rdaddr_r;
+    wire [7:0] write_data  = EVBUS ? ev_d : wrdata_r;
 
     always @* begin
         vram_addr_select_next            = vram_addr_select_r;

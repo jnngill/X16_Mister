@@ -7,9 +7,11 @@
 // max-volume alg-7 voice on ch0 through busy-polled writes (like real X16
 // software), and PASSES when o_EMU_L/R produce nonzero audio.
 // ============================================================================
-module tb_ym;
+// SLAM=1 writes without ever polling BUSY, 2 cycles apart: the CPU is made to
+// wait instead (ym_ready), and every write must still arrive, in order.
+module tb_ym #(parameter integer HALF = 625, parameter integer SLAM = 0);
     reg pix_clk = 0; always #20   pix_clk = ~pix_clk;   // 25 MHz
-    reg cpu_clk = 0; always #62.5 cpu_clk = ~cpu_clk;   // 8 MHz
+    reg cpu_clk = 0; always #(HALF/10.0) cpu_clk = ~cpu_clk;   // 8 MHz
     reg sys_rst_n = 0;
 
     // ---- CPU-side bus stimulus ----
@@ -18,6 +20,7 @@ module tb_ym;
     reg        a0     = 0;
     reg  [7:0] wdata  = 8'h00;
     wire       ym_wr  = ym_cs & ~rwn;
+    wire       ym_ready;
 
     // ======================= x16.sv GLUE (verbatim) ========================
     wire [15:0] ym_emu_r, ym_emu_l;
@@ -35,12 +38,10 @@ module tb_ym;
     wire ym_pcen_n = (ym_div != 3'd0);
 
     reg        ym_req_t = 1'b0;
-    reg        ym_wr_d  = 1'b0;
     reg        ym_wa0   = 1'b0;
     reg  [7:0] ym_wdat  = 8'h00;
     always @(posedge cpu_clk) begin
-        ym_wr_d <= ym_wr;
-        if (ym_wr & ~ym_wr_d) begin
+        if (ym_wr & ym_ready) begin
             ym_wa0   <= a0;
             ym_wdat  <= wdata;
             ym_req_t <= ~ym_req_t;
@@ -83,6 +84,11 @@ module tb_ym;
                 if (ym_a0_r) begin           // data write: track OPM busy
                     ym_post <= 2'd2;
                     ym_tmo  <= 9'd200;       // ~8 us guard for the rise
+                end else if (ym_bus_wr) begin
+                    // address write: the OPM takes up to 3 phi1 cycles (42
+                    // clocks) to pass it on, and data written before that
+                    // can go to the wrong register.  Stay pending until then.
+                    ym_hold <= 5'd30;
                 end else begin               // address write: done
                     ym_ack_t <= ~ym_ack_t;
                     ym_post  <= 2'd0;
@@ -118,6 +124,7 @@ module tb_ym;
         ym_status_c <= ym_status_s;
     end
     wire ym_pending = ym_req_t ^ ym_ack_s[1];
+    assign ym_ready = ~(ym_wr & ym_pending);
     wire [7:0] ym_rd_data = {ym_status_c[7] | ym_pending, ym_status_c[6:0]};
 
     IKAOPM #(
@@ -150,25 +157,27 @@ module tb_ym;
     task ymreg(input [7:0] addr, input [7:0] val);
         begin
             guard = 0;
-            while (ym_rd_data[7]) begin       // busy (incl. pending shadow)
+            while (ym_rd_data[7] && !SLAM) begin       // busy (incl. pending shadow)
                 @(posedge cpu_clk); guard = guard + 1;
                 if (guard > 100000) begin
                     $display("[YM  ] FAIL: busy never cleared (addr %02x)", addr);
                     $finish;
                 end
             end
-            a0 <= 0; wdata <= addr; ym_cs <= 1; rwn <= 0; @(posedge cpu_clk);
-            ym_cs <= 0; rwn <= 1;   repeat (4) @(posedge cpu_clk);
+            a0 <= 0; wdata <= addr; ym_cs <= 1; rwn <= 0;
+            @(posedge cpu_clk); while (!ym_ready) @(posedge cpu_clk);
+            ym_cs <= 0; rwn <= 1;   repeat (SLAM ? 2 : 4) @(posedge cpu_clk);
             guard = 0;
-            while (ym_rd_data[7]) begin
+            while (ym_rd_data[7] && !SLAM) begin
                 @(posedge cpu_clk); guard = guard + 1;
                 if (guard > 100000) begin
                     $display("[YM  ] FAIL: busy stuck after addr write");
                     $finish;
                 end
             end
-            a0 <= 1; wdata <= val;  ym_cs <= 1; rwn <= 0; @(posedge cpu_clk);
-            ym_cs <= 0; rwn <= 1;   repeat (4) @(posedge cpu_clk);
+            a0 <= 1; wdata <= val;  ym_cs <= 1; rwn <= 0;
+            @(posedge cpu_clk); while (!ym_ready) @(posedge cpu_clk);
+            ym_cs <= 0; rwn <= 1;   repeat (SLAM ? 2 : 4) @(posedge cpu_clk);
         end
     endtask
 
@@ -187,6 +196,13 @@ module tb_ym;
         phi1_d <= u_ym2151.o_phi1;
         if (u_ym2151.o_phi1 ^ phi1_d) phi1_edges = phi1_edges + 1;
     end
+
+    // everything sent must come out of the glue once, in order
+    reg [8:0] sent [0:63]; integer ns = 0, nd = 0, bad = 0;
+    always @(posedge cpu_clk) if (ym_wr & ym_ready) begin sent[ns] = {a0, wdata}; ns = ns + 1; end
+    always @(posedge pix_clk) if (ym_bus_wr && ym_hold == 5'd0) begin
+        if (sent[nd] !== {ym_a0_r, ym_d_r}) bad = bad + 1;
+        nd = nd + 1; end
 
     integer i, nz;
     initial begin
@@ -216,7 +232,8 @@ module tb_ym;
             @(posedge pix_clk);
             if (ym_emu_l !== 16'h0000 || ym_emu_r !== 16'h0000) nz = nz + 1;
         end
-        if (nz > 100)
+        $display("[YM  ] %0d writes sent, %0d delivered, %0d wrong", ns, nd, bad);
+        if (nz > 100 && ns == 24 && nd == 24 && bad == 0)
             $display("[YM  ] *** PASS: audio out (%0d nonzero samples), status=%02x ***",
                      nz, ym_rd_data);
         else

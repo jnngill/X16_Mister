@@ -137,7 +137,7 @@ module tb_periph;
 
     // sim-scale typematic: 200-cycle delay, then every 80 cycles
     ps2_to_smc_bridge #(.TPM_DELAY(200), .TPM_RATE(80)) u_bridge (
-        .clk(cclk), .reset_n(crst_n),
+        .clk(cclk), .reset_n(crst_n), .tick(1'b1),
         .ps2_key(ps2_key), .ps2_mouse(ps2_mouse),
         .ps2_mouse_wheel(ps2_mwheel),
         .uart_byte(ubyte), .uart_byte_valid(uvalid)
@@ -251,7 +251,7 @@ module tb_periph;
     reg  [7:0]  rdb;
 
     rtc_x16 #(.CLK_HZ(RTC_HZ)) u_rtc (
-        .clk(cclk), .reset_n(crst_n),
+        .clk(cclk), .reset_n(crst_n), .tick(1'b1),
         .sda_bus(bus_sda_r), .scl_bus(bus_scl_r),
         .sda_drive_low(rtc_sda_low),
         .hps_rtc(hps_rtc)

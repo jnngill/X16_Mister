@@ -99,8 +99,8 @@ module tb_fb;
     task cpu_cyc(input w, input [24:0] a, input [7:0] d);
         begin
             cs <= 1; we <= w; ba <= a; wd <= d;
-            @(negedge clk);
-            while (!ready) @(negedge clk);
+            @(negedge clk) #1;
+            while (!ready) @(negedge clk) #1;
             @(posedge clk);
             cs <= 0; we <= 0;
         end

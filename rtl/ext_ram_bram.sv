@@ -16,7 +16,9 @@
 // One implementation is selected at compile time (generate) so `mem` keeps a
 // single clean write port + single read port (M10K-inferable).
 //============================================================================
-module ext_ram_bram (
+module ext_ram_bram #(
+    parameter        ZERO_WAIT = 0    // 1 = read mid-cycle, no wait state (as lowram_bram)
+)(
     input  logic        clk,
     input  logic        cs,
     input  logic        we,
@@ -67,6 +69,14 @@ module ext_ram_bram (
 
         assign rd_data = rd_st;
         assign ready   = ~cs | (st == ST_DONE);
+    end else if (ZERO_WAIT) begin : g_zero
+        // Falling-edge read, like lowram_bram.  Its timing is constrained
+        // (half a cpu_clk cycle), unlike when BUG3 below was hunted.
+        logic [7:0] rd_n;
+        always_ff @(posedge clk) if (cs & we) mem[a] <= wr_data;
+        always_ff @(negedge clk) rd_n <= mem[a];
+        assign rd_data = rd_n;
+        assign ready   = 1'b1;
     end else begin : g_fast
         // POSEDGE-registered read with a VERA-style 1-cycle stall (BUG3 fix).
         //

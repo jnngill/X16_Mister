@@ -37,7 +37,7 @@ module tb_rtcwr;
     );
 
     rtc_x16 #(.CLK_HZ(8000)) u_rtc (
-        .clk(clk), .reset_n(res_n),
+        .clk(clk), .reset_n(res_n), .tick(1'b1),
         .sda_bus(bus_sda), .scl_bus(bus_scl), .sda_drive_low(rtc_sda_low),
         .hps_rtc(65'd0),
         .nv_we(1'b0), .nv_addr(7'd0), .nv_wdata(8'd0),

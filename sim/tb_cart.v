@@ -152,8 +152,8 @@ module tb_cart;
     task rd02(input [24:0] a2);
         begin
             cs <= 1; we <= 0; ba <= a2;
-            @(negedge clk);
-            while (!ready) @(negedge clk);
+            @(negedge clk) #1;
+            while (!ready) @(negedge clk) #1;
             rv = rd;
             @(posedge clk);
             cs <= 0;

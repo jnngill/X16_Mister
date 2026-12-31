@@ -38,7 +38,7 @@ module tb_i2cboot;
     wire [7:0]  br_byte;
     wire        br_valid;
     ps2_to_smc_bridge u_bridge (
-        .clk(clk), .reset_n(res_n),
+        .clk(clk), .reset_n(res_n), .tick(1'b1),
         .ps2_key(ps2_key), .ps2_mouse(ps2_mouse),
         .ps2_mouse_wheel(ps2_mwheel),
         .uart_byte(br_byte), .uart_byte_valid(br_valid)
@@ -59,7 +59,7 @@ module tb_i2cboot;
     reg [64:0] hps_rtc = 65'd0;
     rtc_x16 #(.CLK_HZ(2_000_000)) u_rtc (   // fast seconds: forces the
         .clk           (clk),               // "seconds changed, re-read"
-        .reset_n       (res_n),             // path in the date-time loop
+        .reset_n       (res_n), .tick(1'b1),             // path in the date-time loop
         .sda_bus       (bus_sda),
         .scl_bus       (bus_scl),
         .sda_drive_low (rtc_sda_low),

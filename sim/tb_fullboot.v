@@ -238,7 +238,7 @@ module tb_fullboot #(
     assign cpu_rdy = (~vera_read | (vera_read_stall >= 2'd2)) & bram_rdy & sdram_rdy;
 
     via65c22 u_via1 (
-        .clk(cpu_clk), .reset_n(res_n), .cs(via1_cs), .rwn(r_w_n),
+        .clk(cpu_clk), .reset_n(res_n), .tick(1'b1), .cs(via1_cs), .rwn(r_w_n),
         .enable(cpu_rdy), .addr(addr[3:0]), .di(dout), .do_o(via1_data),
         .pa_in(via1_pa_in), .pa_out(via1_pa_out), .pa_oe(via1_pa_oe),
         .pb_in(via1_pb_in), .pb_out(via1_pb_out), .pb_oe(via1_pb_oe),
@@ -246,7 +246,7 @@ module tb_fullboot #(
         .irq_n(via1_irq_n)
     );
     via65c22 u_via2 (
-        .clk(cpu_clk), .reset_n(res_n), .cs(via2_cs), .rwn(r_w_n),
+        .clk(cpu_clk), .reset_n(res_n), .tick(1'b1), .cs(via2_cs), .rwn(r_w_n),
         .enable(cpu_rdy), .addr(addr[3:0]), .di(dout), .do_o(via2_data),
         .pa_in(via2_pa_in), .pa_out(via2_pa_out), .pa_oe(via2_pa_oe),
         .pb_in(via2_pb_in), .pb_out(via2_pb_out), .pb_oe(via2_pb_oe),
@@ -264,7 +264,7 @@ module tb_fullboot #(
 
     reg [64:0] hps_rtc = 65'd0;
     rtc_x16 u_rtc (
-        .clk(cpu_clk), .reset_n(res_n),
+        .clk(cpu_clk), .reset_n(res_n), .tick(1'b1),
         .sda_bus(bus_sda), .scl_bus(bus_scl), .sda_drive_low(rtc_sda_drv_low),
         .hps_rtc(hps_rtc)
     );

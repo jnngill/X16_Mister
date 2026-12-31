@@ -40,6 +40,7 @@
 module via65c22 (
     input  logic        clk,
     input  logic        reset_n,
+    input  logic        tick,      // 8 MHz enable for the timers (1 when clk is 8 MHz)
 
     // CPU bus
     input  logic        cs,        // parent says "this access is mine"
@@ -196,10 +197,11 @@ module via65c22 (
             t2_running_r <= 1'b0;
         end else begin
             // ---- Timer 1 ---------------------------------------------------
-            // Counts every cpu_clk.  When it reaches 0xFFFF after underflow,
+            // Counts every tick.  When it reaches 0xFFFF after underflow,
             // raise IFR[6].  Free-run (ACR[6]=1) reloads from latch; one-shot
             // (ACR[6]=0) stops.
-            if (t1_cnt_r == 16'h0000) begin
+            if (!tick) begin end
+            else if (t1_cnt_r == 16'h0000) begin
                 if (t1_running_r) ifr_r[6] <= 1'b1;
                 if (acr_r[6]) begin
                     // free-run: reload from latch
@@ -215,7 +217,8 @@ module via65c22 (
             end
 
             // ---- Timer 2 (mode 0 only: timed interrupt) -------------------
-            if (t2_cnt_r == 16'h0000) begin
+            if (!tick) begin end
+            else if (t2_cnt_r == 16'h0000) begin
                 if (t2_running_r) begin
                     ifr_r[5]     <= 1'b1;
                     t2_running_r <= 1'b0;   // one-shot
