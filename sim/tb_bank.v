@@ -12,6 +12,7 @@
 module tb_bank #(
     parameter integer CPU816 = 0,   // 0 = r65c02, 1 = P65C816
     parameter integer CPUMJ  = 0    // 1 = MJoergen 65c02 (overrides CPU816)
+    ,parameter integer CACHE = 0    // 1 = hiram_cache.sv (not with the r65c02)
 );
     // 8 MHz CPU clock, 100 MHz SDRAM clock (same 12.5 ratio as hardware)
     reg cpu_clk = 0;   always #62.5 cpu_clk   = ~cpu_clk;
@@ -96,7 +97,8 @@ module tb_bank #(
     reg  [7:0] ld_data = 0;
     wire       ld_busy;
 
-    ext_ram_sdram u_ext (
+    ext_ram_sdram #(.CACHE(CACHE)) u_ext (
+        .flush(~res_n), .fill_one(1'b0),
         .clk(cpu_clk), .sdram_clk(sdram_clk), .reset_n(mem_res_n),
         .cs(ext_sdram_cs), .we(ext_sdram_we),
         .byte_addr(ext_sdram_addr), .wr_data(dout),
@@ -196,9 +198,9 @@ module tb_bank #(
         repeat (20) @(posedge cpu_clk);
         $display("[LD  ] after stream: state=%0d ldf_cnt=%0d mem[480000..3]=%02x %02x %02x %02x mem[483EFF]=%02x",
                  u_ext.state, u_ext.ldf_cnt,
-                 u_ext.u_sdram.mem[25'h480000], u_ext.u_sdram.mem[25'h480001],
-                 u_ext.u_sdram.mem[25'h480002], u_ext.u_sdram.mem[25'h480003],
-                 u_ext.u_sdram.mem[25'h483EFF]);
+                 u_ext.u_sdram.wmem[25'h480000][7:0], u_ext.u_sdram.wmem[25'h480001][7:0],
+                 u_ext.u_sdram.wmem[25'h480002][7:0], u_ext.u_sdram.wmem[25'h480003][7:0],
+                 u_ext.u_sdram.wmem[25'h483EFF][7:0]);
         res_n = 1;
         fork
             begin : t
@@ -214,15 +216,15 @@ module tb_bank #(
                              u_lowram.mem[7], u_lowram.mem[8], u_lowram.mem[9]);
                 end
                 $display("[MEM] b40 C000=%02x(5A)  b40 FFF0=%02x(66)  b41 C000=%02x(C3)  b40 C200=%02x(5C)  b40 C100=%02x(A9)",
-                         u_ext.u_sdram.mem[cart_a(8'd40, 14'h0000)],
-                         u_ext.u_sdram.mem[cart_a(8'd40, 14'h3FF0)],
-                         u_ext.u_sdram.mem[cart_a(8'd41, 14'h0000)],
-                         u_ext.u_sdram.mem[cart_a(8'd40, 14'h0200)],
-                         u_ext.u_sdram.mem[cart_a(8'd40, 14'h0100)]);
+                         u_ext.u_sdram.wmem[cart_a(8'd40, 14'h0000)][7:0],
+                         u_ext.u_sdram.wmem[cart_a(8'd40, 14'h3FF0)][7:0],
+                         u_ext.u_sdram.wmem[cart_a(8'd41, 14'h0000)][7:0],
+                         u_ext.u_sdram.wmem[cart_a(8'd40, 14'h0200)][7:0],
+                         u_ext.u_sdram.wmem[cart_a(8'd40, 14'h0100)][7:0]);
                 $display("[MEM] hiram b2 A000=%02x(11)  b2 BFFF=%02x(77)  b3 A000=%02x(22)",
-                         u_ext.u_sdram.mem[25'd2*8192 + 0],
-                         u_ext.u_sdram.mem[25'd2*8192 + 13'h1FFF],
-                         u_ext.u_sdram.mem[25'd3*8192 + 0]);
+                         u_ext.u_sdram.wmem[25'd2*8192 + 0][7:0],
+                         u_ext.u_sdram.wmem[25'd2*8192 + 13'h1FFF][7:0],
+                         u_ext.u_sdram.wmem[25'd3*8192 + 0][7:0]);
                 disable w;
             end
             begin : w

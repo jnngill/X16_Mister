@@ -807,10 +807,18 @@ module emu
                                : cart_cs                 ? {3'b001, rom_bank_r, cpu_a[13:0]}
                                :                           {4'd0,   ram_bank_r, cpu_a[12:0]};
 
-    ext_ram_sdram #(.FB_BASE_WORD(24'h800000)) u_hiram (
+    // Read cache: needs a CPU that freezes on rdy, so not for the r65c02 build.
+`ifdef CPU_R65C02
+    localparam HIRAM_CACHE = 0;
+`else
+    localparam HIRAM_CACHE = 1;
+`endif
+    ext_ram_sdram #(.FB_BASE_WORD(24'h800000), .CACHE(HIRAM_CACHE)) u_hiram (
         .clk        (cpu_clk),
         .sdram_clk  (sdram_clk),
         .reset_n    (mem_reset_n),           // stays alive during ROM/cart downloads
+        .flush      (~cpu_reset_n),          // loaders rewrite SDRAM only in CPU reset
+        .fill_one   (bmp_master_en & bmp_enable),  // keep SDRAM time for scanout
         .cs         (ext_sdram_cs),          // HiRAM banks 2-255 or cart banks 32-255
         .we         (ext_sdram_we),
         .byte_addr  (ext_sdram_addr),

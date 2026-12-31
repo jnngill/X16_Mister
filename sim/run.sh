@@ -92,7 +92,7 @@ case "${1:-both}" in
          "$C816/P65816_pkg.vhd" "$C816/BCDAdder.vhd" "$C816/AddSubBCD.vhd" \
          "$C816/ALU.vhd" "$C816/AddrGen.vhd" "$C816/MCode.vhd" \
          "$C816/P65C816.vhd" "$C816/p65c816_wrap.vhd"
-    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/ext_ram_bram.sv \
+    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/ext_ram_bram.sv \
          ../rtl/lowram_bram.sv sdram_sim.v tb_bank.v
     vsim -c -gCPU816=1 -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
     exit 0 ;;
@@ -103,7 +103,7 @@ case "${1:-both}" in
     ld65 -C banktest.cfg banktest.o -o banktest.rom
     od -An -v -tx1 banktest.rom | tr -s ' ' '\n' | grep -v '^$' > banktest.hex
     compile_mj
-    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/ext_ram_bram.sv \
+    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/ext_ram_bram.sv \
          ../rtl/lowram_bram.sv sdram_sim.v tb_bank.v
     vsim -c -gCPUMJ=1 -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
     exit 0 ;;
@@ -116,7 +116,7 @@ case "${1:-both}" in
   wfifo)
     # ext_ram_sdram write-FIFO unit test: '816-held writes (repeat-push hunt)
     # + r65c02 blow-through writes (fix safety regression).
-    vlog -quiet -sv ../rtl/ext_ram_sdram.sv sdram_sim.v tb_wfifo.v
+    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv sdram_sim.v tb_wfifo.v
     vsim -c -do "run -all; quit -f" tb_wfifo 2>&1 | grep -E "WF|Error|Fatal"
     exit 0 ;;
   serial)
@@ -125,12 +125,20 @@ case "${1:-both}" in
     vsim -c -do "run -all; quit -f" tb_serial_afe 2>&1 | grep -E "SER|Error|Fatal"
     vsim -c -do "run -all; quit -f" tb_serial_race 2>&1 | grep -E "RACE|RATE|Error|Fatal"
     exit 0 ;;
+  hcache)
+    # HiRAM/cart read cache: random traffic against a memory model, plus wait
+    # states per read with the cache off and on.
+    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv sdram_sim.v tb_hcache.v tb_wfifo.v
+    vsim -c -gCACHE=0 -gOPS=20000 -do "run -all; quit -f" tb_hcache 2>&1 | grep -E "HC|Error|Fatal"
+    vsim -c -gCACHE=1 -do "run -all; quit -f" tb_hcache 2>&1 | grep -E "HC|Error|Fatal"
+    vsim -c -gCACHE=1 -do "run -all; quit -f" tb_wfifo 2>&1 | grep -E "WF|Error|Fatal"
+    exit 0 ;;
   fb)
     # Framebuffer 16-bit-tap read/stream path (SDRAM-backed bitmap layer):
     # sdram.v dout16 + planar layout + ext_ram_sdram fb stream client.  Checks
     # single word, full 640px line + cadence, CPU interleave, planar write
     # round-trip.  sdram_sim.v is the two-plane 16-bit model.
-    vlog -quiet -sv ../rtl/ext_ram_sdram.sv sdram_sim.v tb_fb.v
+    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv sdram_sim.v tb_fb.v
     vsim -c -do "run -all; quit -f" tb_fb 2>&1 | grep -E "FB  |Error|Fatal"
     exit 0 ;;
   bitmap)
@@ -140,11 +148,11 @@ case "${1:-both}" in
     # checked against palette[golden(x,y)]).  TMODE=1 (8bpp), TMODE=2 (4bpp).
     vlog -quiet -sv ../rtl/bitmap_regs.sv tb_bmpregs.v
     vsim -c -do "run -all; quit -f" tb_bmpregs 2>&1 | grep -E "BR  |Error|Fatal"
-    vlog -quiet -sv ../rtl/bitmap_regs.sv ../rtl/ext_ram_sdram.sv sdram_sim.v tb_bmpio.v
+    vlog -quiet -sv ../rtl/bitmap_regs.sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv sdram_sim.v tb_bmpio.v
     vsim -c -do "run -all; quit -f" tb_bmpio 2>&1 | grep -E "BIO |Error|Fatal"
-    vlog -quiet -sv ../rtl/bitmap_regs.sv ../rtl/ext_ram_sdram.sv sdram_sim.v tb_blit.v
+    vlog -quiet -sv ../rtl/bitmap_regs.sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv sdram_sim.v tb_blit.v
     vsim -c -do "run -all; quit -f" tb_blit 2>&1 | grep -E "BLIT|Error|Fatal"
-    vlog -quiet -sv ../rtl/bitmap_engine.sv ../rtl/ext_ram_sdram.sv sdram_sim.v tb_bitmap.v
+    vlog -quiet -sv ../rtl/bitmap_engine.sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv sdram_sim.v tb_bitmap.v
     for M in 1 2; do
       echo "----- TMODE=$M -----"
       vsim -c -gTMODE=$M -do "run -all; quit -f" tb_bitmap 2>&1 | grep -E "BMP |Error|Fatal"
@@ -161,7 +169,7 @@ case "${1:-both}" in
          "$C816/ALU.vhd" "$C816/AddrGen.vhd" "$C816/MCode.vhd" \
          "$C816/P65C816.vhd" "$C816/p65c816_wrap.vhd"
     vlog -quiet -sv +define+BAKE_ROM ../rtl/rom_banks.sv ../rtl/lowram_bram.sv \
-         ../rtl/ext_ram_sdram.sv ../rtl/ext_ram_bram.sv sdram_sim.v \
+         ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/ext_ram_bram.sv sdram_sim.v \
          ../rtl/via65c22.sv ../rtl/smc_x16.sv ../rtl/rtc_x16.sv \
          vera_stub.sv tb_fullboot.v
     vsim -c -gCPU816=1 -do "run -all; quit -f" tb_fullboot 2>&1 | grep -E "HB|BRK|MON|KEY|TBC|Error|Fatal"
@@ -173,7 +181,7 @@ case "${1:-both}" in
     mkdir -p rom && cp -f ../rom/rom.hex rom/rom.hex
     compile_mj
     vlog -quiet -sv +define+BAKE_ROM ../rtl/rom_banks.sv ../rtl/lowram_bram.sv \
-         ../rtl/ext_ram_sdram.sv ../rtl/ext_ram_bram.sv sdram_sim.v \
+         ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/ext_ram_bram.sv sdram_sim.v \
          ../rtl/via65c22.sv ../rtl/smc_x16.sv ../rtl/rtc_x16.sv \
          vera_stub.sv tb_fullboot.v
     vsim -c -gCPUMJ=1 -do "run -all; quit -f" tb_fullboot 2>&1 | grep -E "HB|BRK|MON|KEY|TBC|Error|Fatal"
@@ -184,7 +192,7 @@ case "${1:-both}" in
     # BRK trap dumps the wild-jump trail.  Slow: tens of minutes.
     mkdir -p rom && cp -f ../rom/rom.hex rom/rom.hex
     vlog -quiet -sv +define+BAKE_ROM ../rtl/rom_banks.sv ../rtl/lowram_bram.sv \
-         ../rtl/ext_ram_sdram.sv ../rtl/ext_ram_bram.sv sdram_sim.v \
+         ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/ext_ram_bram.sv sdram_sim.v \
          ../rtl/via65c22.sv ../rtl/smc_x16.sv ../rtl/rtc_x16.sv \
          vera_stub.sv tb_fullboot.v
     vsim -c -do "run -all; quit -f" tb_fullboot 2>&1 | grep -E "HB|BRK|MON|KEY|TBC|Error|Fatal"
@@ -207,7 +215,7 @@ case "${1:-both}" in
     ca65 --cpu 65C02 banktest.s -o banktest.o
     ld65 -C banktest.cfg banktest.o -o banktest.rom
     od -An -v -tx1 banktest.rom | tr -s ' ' '\n' | grep -v '^$' > banktest.hex
-    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/ext_ram_bram.sv \
+    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/ext_ram_bram.sv \
          ../rtl/lowram_bram.sv sdram_sim.v tb_bank.v
     vsim -c -do "run -all; quit -f" tb_bank 2>&1 | grep -E "TBC|MEM|LD|Error|Fatal"
     exit 0 ;;
@@ -227,7 +235,7 @@ case "${1:-both}" in
   cart)
     # Cart RAM save-back (2026-07-07): SC2 image -> restore via loader port
     # (16 KB multi-block), dirty-sector-only save via the bk_* read port.
-    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/cart_backer.sv          sdram_sim.v tb_cart.v
+    vlog -quiet -sv ../rtl/ext_ram_sdram.sv ../rtl/hiram_cache.sv ../rtl/cart_backer.sv          sdram_sim.v tb_cart.v
     vsim -c -do "run -all; quit -f" tb_cart 2>&1 | grep -E "CART|Error|Fatal"
     exit 0 ;;
   spi100)

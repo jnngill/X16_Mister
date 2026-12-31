@@ -38,11 +38,18 @@
 // NOTE: requires the MiSTer SDRAM module present.  Needs PLL outclk_3 = 100 MHz.
 //============================================================================
 module ext_ram_sdram #(
-    parameter [23:0] FB_BASE_WORD = 24'h800000   // bitmap framebuffer word base (blit only)
+    parameter [23:0] FB_BASE_WORD = 24'h800000,  // bitmap framebuffer word base (blit only)
+    parameter        CACHE = 0                   // 1 = 4 KB read cache (hiram_cache.sv).  Needs a CPU
+                                                 // that freezes on rdy (P65C816, mj65c02), not r65c02.
 )(
     input  logic        clk,          // cpu_clk (8 MHz)  -- CPU interface domain
     input  logic        sdram_clk,    // 100 MHz          -- SDRAM controller domain
     input  logic        reset_n,      // async; released in cpu_clk domain
+
+    // Cache control (clk domain; ignored when CACHE=0)
+    input  logic        flush,        // drop all cached bytes (tie to CPU reset)
+    input  logic        fill_one,     // 1 = fetch single bytes, not 8-byte lines:
+                                      // leaves SDRAM time for bitmap scanout
 
     // CPU interface  (clk domain)
     input  logic        cs,           // access targets this module (HiRAM or cart)
@@ -148,6 +155,17 @@ module ext_ram_sdram #(
     logic [24:0] lat_addr;
     logic  [7:0] lat_wdata;
 
+    // ---- cache line fill (CACHE=1) ----
+    // One request fetches the wanted byte first, then the other 7 of its
+    // 8-byte line, wrapping.  The fast domain parks byte n in fl_buf[n] and
+    // then sets fl_done[n] to the fill's phase; each done bit crosses on its
+    // own 2-FF synchronizer and its byte is stable by then.
+    logic        lat_fill;       // cpu_clk : this read is a cache fill
+    logic        lat_line;       // cpu_clk : fetch all 8 bytes (else just one)
+    logic        lat_ph;         // cpu_clk : phase, flips for every fill
+    logic  [7:0] fl_buf [0:7];   // sdram_clk
+    logic  [7:0] fl_done;        // sdram_clk
+
     // ---- fast-domain snapshot of the captured params ----
     logic       sd_ce, sd_we_l, sd_refresh;
     logic [24:0] acc_addr;
@@ -219,8 +237,56 @@ module ext_ram_sdram #(
     logic [1:0]  ack_s;
     logic        ack_d, waiting, served_valid, wr_since_issue;
     wire         ack_edge  = (ack_s[1] != ack_d);
-    wire         need_read = cs & ~we & ~served_valid;
-    wire         wpop      = ~waiting & wf_nonempty;
+    logic        hit_q;          // cache delivery cycle: rd_data is from the cache
+    logic        fill_active;
+    wire         need_read = cs & ~we & ~served_valid & ~hit_q;
+    wire         can_issue = ~waiting & ~fill_active;
+    wire         wpop      = can_issue & wf_nonempty;
+
+    // ======================================================================
+    // Read cache.  Without it every banked read waits for a full SDRAM round
+    // trip; a hit costs one wait state, like the BRAM banks 0/1.
+    // hit_q is a registered one-cycle delivery flag, same shape as
+    // served_valid, so the rdy cone still sees registers only.
+    // ======================================================================
+    wire         c_usable, c_hit, c_busy;
+    wire   [7:0] c_data, c_valid, c_pair;
+    logic  [7:0] fl_pair;        // neighbour of the wanted byte, already cached
+    logic  [7:0] fl_done_s1, fl_done_s2;
+    logic  [7:0] fl_valid;       // valid bits of the line being filled
+    logic  [3:0] fl_n;           // next byte to install
+    logic        fl_kill;        // line written (or flushed) mid-fill: stop installing
+    wire   [2:0] fl_off   = lat_addr[2:0] + fl_n[2:0];
+    wire         fl_ready = fill_active & (fl_done_s2[fl_n[2:0]] == lat_ph);
+    wire         fl_last  = (fl_n[2:0] == (lat_line ? 3'd7 : 3'd0));
+    // a write committing on this very edge must win over the older SDRAM byte
+    wire         ins_en   = fl_ready & ~fl_kill & ~flush & ~c_busy & ~wpush;
+    // the cache stores 16-bit words: find the byte sharing fl_off's word.  In a
+    // line fill it is taken from fl_buf once it has arrived (until then its
+    // valid bit is clear); in a single-byte fill it is what the cache held.
+    wire   [2:0] fl_on     = (fl_off ^ 3'd1) - lat_addr[2:0];
+    wire   [7:0] fl_new    = fl_buf[fl_n[2:0]];
+    wire   [7:0] fl_other  = lat_line ? fl_buf[fl_on] : fl_pair;
+    wire  [15:0] ins_word  = fl_off[0] ? {fl_new, fl_other} : {fl_other, fl_new};
+    wire   [7:0] ins_valid = fl_valid | (8'd1 << fl_off);
+
+    generate if (CACHE != 0) begin : g_cache
+        hiram_cache u_cache (
+            .clk(clk), .reset_n(reset_n), .flush(flush),
+            .addr(byte_addr), .usable(c_usable), .hit(c_hit),
+            .hit_data(c_data), .line_valid(c_valid), .pair_data(c_pair), .busy(c_busy),
+            .wr_commit(wpush), .wr_data(wr_data),
+            .ins_en(ins_en), .ins_addr({lat_addr[22:3], fl_off}),
+            .ins_word(ins_word), .ins_valid(ins_valid)
+        );
+    end else begin : g_nocache
+        assign c_usable = 1'b0;
+        assign c_hit    = 1'b0;
+        assign c_busy   = 1'b0;
+        assign c_data   = 8'h00;
+        assign c_valid  = 8'h00;
+        assign c_pair   = 8'h00;
+    end endgenerate
 
     always_ff @(posedge clk or negedge reset_n) begin
         if (!reset_n) begin
@@ -229,7 +295,32 @@ module ext_ram_sdram #(
             lat_we <= 1'b0; lat_addr <= 25'h0; lat_wdata <= 8'h00;
             wf_rd <= 2'd0; wf_wr <= 2'd0; wf_cnt <= 3'd0;
             rd_data <= 8'h00;
+            hit_q <= 1'b0; fill_active <= 1'b0; fl_kill <= 1'b0;
+            fl_n <= 4'd0; fl_valid <= 8'h00; fl_pair <= 8'h00;
+            fl_done_s1 <= 8'h00; fl_done_s2 <= 8'h00;
+            lat_fill <= 1'b0; lat_line <= 1'b0; lat_ph <= 1'b0;
         end else begin
+            fl_done_s1 <= fl_done;
+            fl_done_s2 <= fl_done_s1;
+
+            // cache hit: deliver next cycle (hits keep flowing while writes
+            // drain or a line is still filling)
+            hit_q <= need_read & c_hit & ~c_busy;
+            if (need_read & c_hit & ~c_busy) rd_data <= c_data;
+
+            // line fill: move arrived bytes into the cache, one per clock
+            if (ins_en) begin
+                fl_valid <= ins_valid;
+                fl_n     <= fl_n + 4'd1;
+                if (fl_last) fill_active <= 1'b0;
+            end
+            if (fill_active) begin
+                if (flush | (wpush & (byte_addr[24:3] == lat_addr[24:3])))
+                    fl_kill <= 1'b1;
+                // (single-byte fills set all the done bits at once)
+                if (fl_kill && (fl_done_s2[7] == lat_ph)) fill_active <= 1'b0;
+            end
+
             ack_s <= {ack_s[0], ack_tgl};
             ack_d <= ack_s[1];
 
@@ -242,7 +333,7 @@ module ext_ram_sdram #(
             if (!cs)                     served_valid <= 1'b0;
 
             // issue the next access: FIFO writes first, then the bus read
-            if (!waiting) begin
+            if (can_issue) begin
                 if (wf_nonempty) begin
                     lat_we               <= 1'b1;
                     {lat_addr, lat_wdata} <= wfifo[wf_rd];
@@ -250,7 +341,17 @@ module ext_ram_sdram #(
                     req_tgl              <= ~req_tgl;
                     waiting              <= 1'b1;
                     wr_since_issue       <= 1'b0;
-                end else if (need_read) begin
+                end else if (need_read & ~c_hit) begin
+                    lat_fill       <= c_usable;
+                    if (c_usable) begin
+                        lat_line    <= ~fill_one;
+                        lat_ph      <= ~lat_ph;
+                        fill_active <= 1'b1;
+                        fl_kill     <= 1'b0;
+                        fl_n        <= 4'd0;
+                        fl_valid    <= fill_one ? c_valid : 8'h00;
+                        fl_pair     <= c_pair;
+                    end
                     lat_we         <= 1'b0;
                     lat_addr       <= byte_addr;
                     req_tgl        <= ~req_tgl;
@@ -313,7 +414,7 @@ module ext_ram_sdram #(
     // writes (the P65C816's RDY_IN is a global clock enable) would deadlock
     // without this: the held write re-pushes wpush each cycle, keeps
     // served_valid cleared, and ready would stay 0 forever.
-    assign ready = (~cs | we | (served_valid & ~waiting)) & ~wf_hi;
+    assign ready = (~cs | we | (served_valid & ~waiting) | hit_q) & ~wf_hi;
 
     // ======================================================================
     // SDRAM domain (sdram_clk, 100 MHz) -- init / refresh / loader / access.
@@ -342,6 +443,11 @@ module ext_ram_sdram #(
     logic        acc_is_fb, fb_active;
     logic [23:0] fb_ptr;
     logic [10:0] fb_left;
+
+    // Cache fill: early completion like fb (dout16 is valid by FB_CYC).  The
+    // wanted byte is taken as the CPU request; fl_run carries the other 7.
+    logic        acc_is_fill, fl_run;
+    logic  [2:0] fl_cnt;
 
     // Blit client: alternates READ (capture a byte) / WRITE (store it),
     // advancing until blen hits 0.  Sits below the scanout in S_IDLE priority.
@@ -374,6 +480,7 @@ module ext_ram_sdram #(
             acc_is_blit <= 1'b0; blit_active <= 1'b0; blit_wr <= 1'b0;
             blit_byte <= 8'h0; bsrc <= 20'd0; bdst <= 20'd0; blen <= 20'd0;
             bstart_s <= 2'b0; bstart_d <= 1'b0; blit_done <= 1'b0;
+            acc_is_fill <= 1'b0; fl_run <= 1'b0; fl_cnt <= 3'd0; fl_done <= 8'h00;
         end else begin
             sd_ce      <= 1'b0;   // ce/refresh are single-cycle triggers
             sd_refresh <= 1'b0;
@@ -445,10 +552,25 @@ module ext_ram_sdram #(
                         acc_is_blit <= 1'b0;
                         cyc         <= 4'd0;
                         req_pending <= 1'b0;
+                        acc_is_fill <= lat_fill & ~lat_we;
+                        fl_cnt      <= 3'd0;
                         state       <= S_ACC;
                         // dirty snoop for cart_backer (CPU writes only)
                         wr_snoop      <= lat_we;
                         wr_snoop_addr <= lat_addr;
+                    end else if (fl_run) begin
+                        // rest of a cache line
+                        sd_ce         <= 1'b1;
+                        sd_we_l       <= 1'b0;
+                        acc_addr[2:0] <= lat_addr[2:0] + fl_cnt;
+                        acc_addr[24:3]<= lat_addr[24:3];
+                        acc_is_ld     <= 1'b0;
+                        acc_is_bk     <= 1'b0;
+                        acc_is_fb     <= 1'b0;
+                        acc_is_blit   <= 1'b0;
+                        acc_is_fill   <= 1'b1;
+                        cyc           <= 4'd0;
+                        state         <= S_ACC;
                     end else if (fb_active && (fb_left != 11'd0)) begin
                         // framebuffer word: full 16-bit read (A24=0).  Runs
                         // BELOW the CPU so a pending CPU access always slots in
@@ -497,7 +619,21 @@ module ext_ram_sdram #(
                 end
                 S_ACC: begin
                     cyc <= cyc + 4'd1;
-                    if (acc_is_fb) begin
+                    if (acc_is_fill) begin
+                        if (cyc == FB_CYC) begin
+                            fl_buf[fl_cnt] <= sd_dout16[7:0];   // cacheable = A24 low
+                            if (fl_cnt == 3'd0) begin
+                                rd_data_f <= sd_dout16[7:0];
+                                ack_tgl   <= ~ack_tgl;          // wanted byte: release the CPU
+                            end
+                            if (lat_line) fl_done[fl_cnt] <= lat_ph;
+                            else          fl_done         <= {8{lat_ph}};
+                            fl_run      <= lat_line & (fl_cnt != 3'd7);
+                            fl_cnt      <= fl_cnt + 3'd1;
+                            acc_is_fill <= 1'b0;
+                            state       <= S_IDLE;
+                        end
+                    end else if (acc_is_fb) begin
                         // fb read: the word is valid by q>=5 in sdram.v, so we
                         // complete at FB_CYC(6) and the NEXT fb word issues on
                         // the following S_IDLE cycle -> ~8-cycle cadence.  A CPU

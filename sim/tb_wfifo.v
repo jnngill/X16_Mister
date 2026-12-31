@@ -20,7 +20,7 @@
 //   rdy-honoring dead cycles (sta abs shape).  Must pass before AND after
 //   the fix (guards the fix's r65c02 safety).
 // ============================================================================
-module tb_wfifo;
+module tb_wfifo #(parameter integer CACHE = 0);
     reg clk  = 0; always #62.5 clk  = ~clk;    // 8 MHz cpu_clk
     reg fclk = 0; always #5    fclk = ~fclk;   // 100 MHz sdram_clk
     reg res_n = 0;
@@ -31,7 +31,8 @@ module tb_wfifo;
     wire [7:0]  rd;
     wire        ready;
 
-    ext_ram_sdram dut (
+    ext_ram_sdram #(.CACHE(CACHE)) dut (
+        .flush(~res_n), .fill_one(1'b0),
         .clk(clk), .sdram_clk(fclk), .reset_n(res_n),
         .cs(cs), .we(we), .byte_addr(ba), .wr_data(wd),
         .rd_data(rd), .ready(ready),

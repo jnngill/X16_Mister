@@ -27,6 +27,7 @@ module tb_fullboot #(
     // 1 = stream cart.hex (boot2.rom) into cart bank 32 before reset release
     //     (MiSTer auto-load replica; the boot cart probe will FIND and RUN
     //     it).  Requires FASTRAM=0.
+    parameter integer CACHE    = 0,  // 1 = hiram_cache.sv (needs FASTRAM=0)
     parameter integer CARTLOAD = 0
 );
     reg cpu_clk = 0;   always #62.5 cpu_clk = ~cpu_clk;
@@ -150,7 +151,8 @@ module tb_fullboot #(
     end else begin : g_sdram
         // memory gets its own reset so the CART LOADER can stream while the
         // CPU is still held in reset (x16.sv's split-reset download scheme)
-        ext_ram_sdram u_ext (
+        ext_ram_sdram #(.CACHE(CACHE)) u_ext (
+            .flush(~res_n), .fill_one(1'b0),
             .clk(cpu_clk), .sdram_clk(sdram_clk), .reset_n(mem_rst_n),
             .cs(ext_sdram_cs), .we(ext_sdram_we),
             .byte_addr(ext_sdram_addr), .wr_data(dout),
