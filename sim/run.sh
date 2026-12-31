@@ -119,6 +119,12 @@ case "${1:-both}" in
     vlog -quiet -sv ../rtl/ext_ram_sdram.sv sdram_sim.v tb_wfifo.v
     vsim -c -do "run -all; quit -f" tb_wfifo 2>&1 | grep -E "WF|Error|Fatal"
     exit 0 ;;
+  serial)
+    # serial card auto-RTS: no byte lost while the CPU is busy
+    vlog -quiet -sv ../rtl/x16_serial_card.sv tb_serial_afe.v tb_serial_race.v
+    vsim -c -do "run -all; quit -f" tb_serial_afe 2>&1 | grep -E "SER|Error|Fatal"
+    vsim -c -do "run -all; quit -f" tb_serial_race 2>&1 | grep -E "RACE|RATE|Error|Fatal"
+    exit 0 ;;
   fb)
     # Framebuffer 16-bit-tap read/stream path (SDRAM-backed bitmap layer):
     # sdram.v dout16 + planar layout + ext_ram_sdram fb stream client.  Checks

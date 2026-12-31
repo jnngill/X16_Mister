@@ -79,7 +79,15 @@ module x16_serial_card
     wire current_parity_stick = lcr[5];
 
     wire [15:0] effective_divisor = (divisor == 16'd0) ? 16'd1 : divisor;
-    wire [15:0] bit_ticks_now = bit_ticks(effective_divisor);
+    // One bit in clocks, times 256: 8 MHz at 921600 baud is 8.68 clocks, so
+    // the fraction has to be carried from bit to bit.
+    localparam integer BIT_K = (CLK_HZ * 256 + 460800) / 921600;
+    wire [31:0] bit_per   = effective_divisor * BIT_K[15:0];
+    wire [15:0] bit_whole = bit_per[23:8] - 16'd1;      // (a count of n takes n+1 clocks)
+    wire [7:0]  bit_frac  = bit_per[7:0];
+    reg  [7:0]  rx_frac, tx_frac;
+    wire [8:0]  rx_frac_n = rx_frac + bit_frac;
+    wire [8:0]  tx_frac_n = tx_frac + bit_frac;
 
     // MiSTer's internal modem/TCP bridge doesn't reliably present CTS to the
     // guest core, and ROMTERM may refuse to transmit when it sees CTS low.
@@ -115,22 +123,23 @@ module x16_serial_card
     // The Cyclone V HPS UART exposes active-low modem-control pins. Keep
     // 16550 MCR semantics active-high inside the guest and invert only at
     // the HPS-facing boundary.
-    assign uart_rts = loopback ? 1'b1 : ~mcr[1];
+    //
+    // Auto-RTS (MCR bit 5, as on the card's 16C2550): with it, RTS also drops
+    // while the receive FIFO is at its trigger level, so the modem waits when
+    // the CPU is busy.  Without it 16 bytes = 1.4 ms at 115200 is all the
+    // slack there is, and the rest are lost.  The sender may still finish a
+    // byte or two, hence 12 instead of the chip's 14 for the top level.
+    reg  rts_hold;
+    wire [4:0] rts_level = (fcr[7:6] == 2'd0) ? 5'd1 :
+                           (fcr[7:6] == 2'd1) ? 5'd4 :
+                           (fcr[7:6] == 2'd2) ? 5'd8 : 5'd12;
+    always @(posedge clk or negedge reset_n)
+        if (!reset_n)                              rts_hold <= 1'b0;
+        else if (!mcr[5])                          rts_hold <= 1'b0;
+        else if (rx_count >= rts_level)            rts_hold <= 1'b1;
+        else if (rx_count <= (rts_level >> 2))     rts_hold <= 1'b0;
+    assign uart_rts = loopback ? 1'b1 : ~(mcr[1] & ~rts_hold);
     assign uart_dtr = loopback ? 1'b1 : ~mcr[0];
-
-    function [15:0] bit_ticks;
-        input [15:0] div;
-        reg [47:0] scaled;
-        begin
-            // Match the X16 dual-UART card timing:
-            // baud = 14.7456 MHz / (16 * divisor) = 921600 / divisor
-            // so clocks/bit = CLK_HZ * divisor / 921600.
-            scaled = (div * CLK_HZ) + 48'd460800;
-            scaled = scaled / 48'd921600;
-            bit_ticks = scaled[15:0];
-            if (scaled == 48'd0) bit_ticks = 16'd1;
-        end
-    endfunction
 
     function parity_bit;
         input [7:0] data;
@@ -149,41 +158,6 @@ module x16_serial_card
             else                  parity_bit = raw;
         end
     endfunction
-
-    task push_rx;
-        input [7:0] data;
-        begin
-            if (rx_count != FIFO_DEPTH) begin
-                rx_fifo[rx_wr_ptr] <= data;
-                rx_wr_ptr <= rx_wr_ptr + 4'd1;
-                rx_count  <= rx_count + 5'd1;
-            end else begin
-                lsr_overrun <= 1'b1;
-            end
-        end
-    endtask
-
-    task clear_rx_fifo;
-        integer i;
-        begin
-            rx_wr_ptr <= 4'd0;
-            rx_rd_ptr <= 4'd0;
-            rx_count  <= 5'd0;
-            for (i = 0; i < FIFO_DEPTH; i = i + 1)
-                rx_fifo[i] <= 8'h00;
-        end
-    endtask
-
-    task clear_tx_fifo;
-        integer i;
-        begin
-            tx_wr_ptr <= 4'd0;
-            tx_rd_ptr <= 4'd0;
-            tx_count  <= 5'd0;
-            for (i = 0; i < FIFO_DEPTH; i = i + 1)
-                tx_fifo[i] <= 8'h00;
-        end
-    endtask
 
     always @(*) begin
         do_o = 8'hFF;
@@ -205,6 +179,13 @@ module x16_serial_card
         reg [3:0] frame_bits;
         reg [11:0] frame_shift;
         reg parity_expected;
+        // The CPU and the line may add and take a byte in the same clock, so
+        // the counts are changed once, at the end.
+        reg       rx_add, rx_take, rx_clr, tx_add, tx_take, tx_clr;
+        reg [7:0] rx_data;
+
+        rx_add = 1'b0; rx_take = 1'b0; rx_clr = 1'b0; rx_data = rx_shift;
+        tx_add = 1'b0; tx_take = 1'b0; tx_clr = 1'b0;
 
         if (!reset_n) begin
             rx_wr_ptr      <= 4'd0;
@@ -240,6 +221,8 @@ module x16_serial_card
             tx_line        <= 1'b1;
             rx_busy        <= 1'b0;
             rx_ticks       <= 16'd0;
+            rx_frac        <= 8'd0;
+            tx_frac        <= 8'd0;
             rx_sample_idx  <= 4'd0;
             rx_shift       <= 8'h00;
             rx_data_bits   <= 4'd8;
@@ -275,26 +258,17 @@ module x16_serial_card
                     3'd0: if (dlab) begin
                               divisor[7:0] <= di;
                           end else if (loopback) begin
-                              push_rx(di);
+                              rx_add  = 1'b1;
+                              rx_data = di;
                           end else if (tx_count != FIFO_DEPTH) begin
-                              tx_fifo[tx_wr_ptr] <= di;
-                              tx_wr_ptr <= tx_wr_ptr + 4'd1;
-                              tx_count  <= tx_count + 5'd1;
+                              tx_add = 1'b1;
                           end
                     3'd1: if (dlab) divisor[15:8] <= di;
                           else      ier <= di;
                     3'd2: begin
-                              fcr <= {2'b00, di[5:0]};
-                              if (di[1]) begin
-                                  rx_wr_ptr <= 4'd0;
-                                  rx_rd_ptr <= 4'd0;
-                                  rx_count  <= 5'd0;
-                              end
-                              if (di[2]) begin
-                                  tx_wr_ptr <= 4'd0;
-                                  tx_rd_ptr <= 4'd0;
-                                  tx_count  <= 5'd0;
-                              end
+                              fcr <= di;
+                              rx_clr = di[1];
+                              tx_clr = di[2];
                           end
                     3'd3: lcr <= di;
                     3'd4: mcr <= di;
@@ -306,8 +280,7 @@ module x16_serial_card
             if (cs && enable && rwn) begin
                 case (addr)
                     3'd0: if (!dlab && (rx_count != 5'd0)) begin
-                              rx_rd_ptr <= rx_rd_ptr + 4'd1;
-                              rx_count  <= rx_count - 5'd1;
+                              rx_take = 1'b1;
                               lsr_overrun <= 1'b0;
                               lsr_parity  <= 1'b0;
                               lsr_framing <= 1'b0;
@@ -340,18 +313,19 @@ module x16_serial_card
 
                 tx_shift     <= frame_shift;
                 tx_bits_left <= frame_bits;
-                tx_ticks     <= bit_ticks_now;
+                tx_ticks     <= bit_whole;
+                tx_frac      <= bit_frac;
                 tx_line      <= 1'b0;
                 tx_busy      <= 1'b1;
-                tx_rd_ptr    <= tx_rd_ptr + 4'd1;
-                tx_count     <= tx_count - 5'd1;
+                tx_take = 1'b1;
             end else if (tx_busy) begin
                 if (tx_ticks != 16'd0) begin
                     tx_ticks <= tx_ticks - 16'd1;
                 end else begin
                     tx_shift <= {1'b1, tx_shift[11:1]};
                     tx_bits_left <= tx_bits_left - 4'd1;
-                    tx_ticks <= bit_ticks_now;
+                    tx_ticks <= bit_whole + tx_frac_n[8];
+                    tx_frac  <= tx_frac_n[7:0];
                     tx_line <= tx_shift[1];
 
                     if (tx_bits_left == 4'd1) begin
@@ -364,7 +338,8 @@ module x16_serial_card
             if (!rx_busy) begin
                 if (rx_prev && !rx_sync) begin
                     rx_busy         <= 1'b1;
-                    rx_ticks        <= bit_ticks_now + (bit_ticks_now >> 1);
+                    rx_ticks        <= bit_whole + (bit_per[23:8] >> 1);
+                    rx_frac         <= bit_frac;
                     rx_sample_idx   <= 4'd0;
                     rx_shift        <= 8'h00;
                     rx_data_bits    <= current_data_bits;
@@ -389,18 +364,42 @@ module x16_serial_card
                 end
 
                 if (rx_sample_idx == (rx_data_bits + rx_parity_en + rx_stop_bits - 4'd1)) begin
-                    if (rx_count != FIFO_DEPTH) begin
-                        rx_fifo[rx_wr_ptr] <= rx_shift;
-                        rx_wr_ptr <= rx_wr_ptr + 4'd1;
-                        rx_count  <= rx_count + 5'd1;
-                    end else begin
-                        lsr_overrun <= 1'b1;
-                    end
+                    rx_add  = 1'b1;
                     rx_busy <= 1'b0;
                 end else begin
                     rx_sample_idx <= rx_sample_idx + 4'd1;
-                    rx_ticks <= bit_ticks_now;
+                    rx_ticks <= bit_whole + rx_frac_n[8];
+                    rx_frac  <= rx_frac_n[7:0];
                 end
+            end
+
+            if (rx_add && rx_count == FIFO_DEPTH && !rx_take) begin
+                lsr_overrun <= 1'b1;
+                rx_add = 1'b0;
+            end
+            if (rx_clr) begin
+                rx_wr_ptr <= 4'd0;
+                rx_rd_ptr <= 4'd0;
+                rx_count  <= 5'd0;
+            end else begin
+                if (rx_add) begin
+                    rx_fifo[rx_wr_ptr] <= rx_data;
+                    rx_wr_ptr <= rx_wr_ptr + 4'd1;
+                end
+                if (rx_take) rx_rd_ptr <= rx_rd_ptr + 4'd1;
+                rx_count <= rx_count + rx_add - rx_take;
+            end
+            if (tx_clr) begin
+                tx_wr_ptr <= 4'd0;
+                tx_rd_ptr <= 4'd0;
+                tx_count  <= 5'd0;
+            end else begin
+                if (tx_add) begin
+                    tx_fifo[tx_wr_ptr] <= di;
+                    tx_wr_ptr <= tx_wr_ptr + 4'd1;
+                end
+                if (tx_take) tx_rd_ptr <= tx_rd_ptr + 4'd1;
+                tx_count <= tx_count + tx_add - tx_take;
             end
         end
     end
