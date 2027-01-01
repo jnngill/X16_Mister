@@ -33,6 +33,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+import zlib
 
 try:
     import fcntl
@@ -1092,6 +1093,18 @@ def fast_command(line):
     return rate if rate and hasattr(termios, 'B%d' % rate) else None
 
 
+# the modem ends a fast session by itself when the X16 has been silent this long
+# (VMP3 5 s, VFILE 10 s; a little more, so that we are never first)
+FAST_SILENCE = {b'VMP3': 5.5, b'VFILE': 10.5}
+
+
+def says_goodbye(end):
+    """Whether these 9 bytes are the modem's goodbye frame (V b seq, no payload, CRC-32).
+
+    After it both ends go back to the rate the fast session began at."""
+    return end[:2] == b'Vb' and end[3:5] == b'\0\0' and zlib.crc32(end[1:5]) == int.from_bytes(end[5:], 'little')
+
+
 def bridge(dev, usb, rate):
     x16, x16_setup = open_serial(dev, rate)
     # no hardware flow control: boards use those lines to reset the chip
@@ -1107,6 +1120,8 @@ def bridge(dev, usb, rate):
     wanted = None           # a fast rate asked for, waiting for the modem's OK
     fast = False
     reply = b''
+    tail = b''              # the end of what the modem said last
+    heard = silence = 0     # when the X16 last spoke, and how long it may be silent
 
     def drain(fd):
         while to[fd]:
@@ -1117,12 +1132,20 @@ def bridge(dev, usb, rate):
             except BlockingIOError:
                 pass
         termios.tcdrain(fd)
+
+    def fast_over():
+        """The fast session has ended: the X16 is back at the old rate."""
+        x16_setup(xrate)
+        find.errors, find.misses = line_errors(x16), 0
     while True:
         w = [fd for fd in to if to[fd]]
         # (a slow X16 holds the modem back in the end)
         r, w, _ = select.select([x16, esp] if len(to[x16]) < 16384 else [x16], w, [], 0.25)
         if not fast and x16 not in r:
             xrate = find.quiet(xrate)
+        if fast and x16 not in r and time.monotonic() - heard > silence:
+            fast = False
+            fast_over()
         for fd in r:
             d = os.read(fd, 4096)       # (unplugging raises OSError and ends us)
             if not d:
@@ -1139,8 +1162,17 @@ def bridge(dev, usb, rate):
                         drain(x16)
                         x16_setup(wanted)
                         fast, wanted, errors = True, None, line_errors(x16)
+                        heard, tail = time.monotonic(), b''
+                elif fast:
+                    # (the last thing it sends; music must not wait for a search)
+                    tail = (tail + d[-9:])[-9:]
+                    if says_goodbye(tail):
+                        drain(x16)      # it goes at the fast rate
+                        fast = False
+                        fast_over()
                 continue
             if fast:
+                heard = time.monotonic()
                 if line_errors(x16) != errors:
                     # the X16 has gone back to the old rate, and these bytes are noise
                     fast = False
@@ -1162,6 +1194,8 @@ def bridge(dev, usb, rate):
                 last = re.split(rb'[\r\n]+', line[:end.start()])[-1]
                 line = b''
                 wanted, reply = fast_command(last), b''
+                if wanted:
+                    silence = FAST_SILENCE[b'VFILE' if b'VFILE' in last.upper() else b'VMP3']
                 new = baud_command(last)
                 if new and (new != rate or new != xrate):
                     # the modem changes half a second after the command,

@@ -6,6 +6,7 @@ import socket
 import threading
 import time
 import unittest
+import zlib
 from unittest import mock
 
 import zimodemd
@@ -143,6 +144,28 @@ class T(unittest.TestCase):
         say(em, b'OK\r\n', xm)
         self.assertEqual(rate(), termios.B921600)
         say(xm, bytes(range(256)) * 8, em), say(em, bytes(range(256)) * 8, xm)
+
+        def goodbye(seq, good=True):
+            f = b'b' + bytes([seq]) + b'\0\0'
+            return b'V' + f + (zlib.crc32(f) ^ (not good)).to_bytes(4, 'little')
+        say(em, goodbye(7, good=False), xm)
+        self.assertEqual(rate(), termios.B921600)       # (only looks like one)
+        say(em, b'Vd' + goodbye(8)[:5], xm)             # the goodbye in two pieces
+        self.assertEqual(rate(), termios.B921600)
+        say(em, goodbye(8)[5:], xm)
+        self.assertEqual(rate(), termios.B57600)
+        say(xm, b'AT +VCHIP"5952,1,1:78"\r', em), say(em, b'CONNECT 1\r\n', xm)
+        self.assertEqual(rate(), termios.B57600)
+        # the X16 goes silent without a goodbye: the modem gives up, and so do we
+        with mock.patch.dict(zimodemd.FAST_SILENCE, {b'VFILE': 1.5}):
+            say(xm, b'AT+VFILE=460800,80\r', em), say(em, b'OK\r\n', xm)
+            self.assertEqual(rate(), termios.B460800)
+            time.sleep(0.7)
+            say(xm, b'VL', em)
+            time.sleep(0.7)
+            self.assertEqual(rate(), termios.B460800)   # counted from its last byte
+            time.sleep(1)
+            self.assertEqual(rate(), termios.B57600)
 
     def test_fast(self):
         for line, want in ((b'AT+VMP3=921600', 921600), (b'at+vfile="460800,80"', 460800), (b'AT+VMP3?', None),
